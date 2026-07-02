@@ -141,10 +141,15 @@ def create_server(
         allow_external_vpn_without_proxy: bool,
     ) -> dict[str, Any]:
         _require_no_active_jobs()
+        # Activating an external VPN with allow_external_vpn_without_proxy will
+        # persistently drop require_proxy. That downgrade must never ride on a
+        # forced (unverified) activation, or an unverified route could silently
+        # replace the proxy requirement. Require a passing verification in that
+        # case regardless of force.
         verification = _require_recent_verification(
             profile_name,
             max_age_seconds=max(1, int(max_verification_age_seconds)),
-            force=force,
+            force=force and not allow_external_vpn_without_proxy,
         )
         activation = activate_profile_in_config(
             config_source=effective_config_source,
