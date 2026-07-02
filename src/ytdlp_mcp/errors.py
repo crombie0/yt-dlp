@@ -63,4 +63,9 @@ class JobCancelledError(YtdlpMcpError):
 def to_error_payload(exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, YtdlpMcpError):
         return exc.to_payload().as_dict()
-    return ErrorPayload("UNEXPECTED_ERROR", str(exc)).as_dict()
+    # Never surface raw internal exception text (filesystem paths, config
+    # values, stack fragments) to the client. Details belong in server logs.
+    return ErrorPayload(
+        "UNEXPECTED_ERROR",
+        "An unexpected internal error occurred.",
+    ).as_dict()
