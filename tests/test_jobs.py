@@ -4,8 +4,27 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ytdlp_mcp.job_repository import SQLiteJobRepository
-from ytdlp_mcp.jobs import JobStore
+from ytdlp_mcp.jobs import JobStore, _redact
 from ytdlp_mcp.policy import Policy
+
+
+class RedactTests(unittest.TestCase):
+    def test_masks_credentials_embedded_in_urls(self):
+        # Regression: proxy/URL userinfo is not covered by the marker list and
+        # previously leaked into job logs verbatim.
+        message = "Failed to connect to socks5h://yt-dlp-mcp:s3cretPass@127.0.0.1:1080"
+        redacted = _redact(message)
+
+        self.assertNotIn("s3cretPass", redacted)
+        self.assertIn("<redacted>", redacted)
+        self.assertIn("127.0.0.1:1080", redacted)
+
+    def test_masks_all_secret_labels_not_just_the_first(self):
+        message = "Cookie: SID=abc123secret; more Authorization: Bearer xyz789token end"
+        redacted = _redact(message)
+
+        self.assertNotIn("abc123secret", redacted)
+        self.assertNotIn("xyz789token", redacted)
 
 
 class JobStoreTests(unittest.TestCase):

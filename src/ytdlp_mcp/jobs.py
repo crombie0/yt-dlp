@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -252,16 +253,19 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+_URL_CREDENTIALS_RE = re.compile(r"://[^/\s@]+@")
+_SECRET_LABEL_RE = re.compile(
+    r"(?i)(cookie|authorization|x-youtube-identity-token|netrc)\s*[:=]\s*[^\r\n]+"
+)
+
+
 def _redact(message: str) -> str:
-    redacted = str(message)
-    sensitive_markers = ("cookie", "authorization", "x-youtube-identity-token", "netrc")
-    for marker in sensitive_markers:
-        lower = redacted.lower()
-        index = lower.find(marker)
-        if index >= 0:
-            redacted = redacted[:index] + marker + "=<redacted>"
-            break
-    return redacted
+    text = str(message)
+    # Mask credentials embedded in URLs/proxies (e.g. socks5h://user:pass@host).
+    text = _URL_CREDENTIALS_RE.sub("://<redacted>@", text)
+    # Mask every "secret-label: value" pair, not only the first occurrence.
+    text = _SECRET_LABEL_RE.sub(lambda m: f"{m.group(1)}=<redacted>", text)
+    return text
 
 
 def _record_payload(record: JobRecord) -> dict[str, Any]:
