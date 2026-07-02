@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -8,6 +9,9 @@ from typing import Any
 from .config import ENV_OVERRIDES, load_configured_policy
 from .errors import PolicyError
 from .policy import Policy
+
+BACKUP_PREFIX = "bak-activate-egress-"
+MAX_ACTIVATION_BACKUPS = 10
 
 
 def activate_profile_in_config(
@@ -107,9 +111,26 @@ def _profile_payload(payload: dict[str, Any], profile_name: str) -> dict[str, An
 
 def _backup_config(path: Path) -> Path:
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak-activate-egress-{timestamp}")
+    backup = path.with_name(f"{path.name}.{BACKUP_PREFIX}{timestamp}")
     backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    _prune_activation_backups(path)
     return backup
+
+
+def _prune_activation_backups(path: Path, *, keep: int = MAX_ACTIVATION_BACKUPS) -> None:
+    """Keep only the newest ``keep`` activation backups for this config file.
+
+    Backup names embed a ``%Y%m%d-%H%M%S`` timestamp, so lexical order matches
+    chronological order. Only backups created by :func:`_backup_config` (matching
+    ``BACKUP_PREFIX``) are considered; unrelated ``.bak-*`` files are left alone.
+    """
+    if keep < 0:
+        return
+    backups = sorted(path.parent.glob(f"{path.name}.{BACKUP_PREFIX}*"))
+    stale = backups[:-keep] if keep else backups
+    for old in stale:
+        with contextlib.suppress(OSError):
+            old.unlink()
 
 
 def _write_config_payload(path: Path, payload: dict[str, Any]) -> None:
