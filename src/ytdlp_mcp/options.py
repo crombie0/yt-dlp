@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,11 @@ ProgressHook = Callable[[dict[str, Any]], None]
 ALLOWED_DOWNLOAD_KINDS = {"video", "audio", "subtitles"}
 ALLOWED_AUDIO_FORMATS = {"best", "m4a", "mp3", "opus", "flac", "wav"}
 ALLOWED_SUBTITLE_FORMATS = {"best", "srt", "vtt", "ass"}
+MAX_FORMAT_SELECTOR_LENGTH = 200
+# yt-dlp format selectors are expressions, not shell commands, but the wrapper
+# still bounds them: letters/digits and the operators used by selector syntax
+# (bv*[height<=1080]+ba/b, best[ext=mp4], comma lists, fallbacks, filters).
+_FORMAT_SELECTOR_RE = re.compile(r"^[A-Za-z0-9 _.,:/*+()\[\]<>=!~&|?-]+$")
 
 
 def build_probe_options(policy: Policy, *, playlist_items: str | None = None) -> dict[str, Any]:
@@ -118,11 +124,12 @@ def validate_download_parameters(
         "download_archive_path": str(archive_path) if archive_path else None,
     }
 
+    validated_selector = _validate_format_selector(format_selector)
     if kind == "video":
-        plan["format_selector"] = format_selector or "bv*+ba/b"
+        plan["format_selector"] = validated_selector or "bv*+ba/b"
         plan["merge_output_format"] = "mp4"
     elif kind == "audio":
-        plan["format_selector"] = format_selector or "bestaudio/best"
+        plan["format_selector"] = validated_selector or "bestaudio/best"
         plan["audio_format"] = _validate_audio_format(audio_format)
     elif kind == "subtitles":
         plan["format_selector"] = None
@@ -227,6 +234,21 @@ def _validate_kind(kind: str) -> str:
         allowed = ", ".join(sorted(ALLOWED_DOWNLOAD_KINDS))
         raise PolicyError(f"kind must be one of: {allowed}.")
     return normalized
+
+
+def _validate_format_selector(format_selector: str | None) -> str | None:
+    if format_selector is None:
+        return None
+    value = format_selector.strip()
+    if not value:
+        return None
+    if len(value) > MAX_FORMAT_SELECTOR_LENGTH:
+        raise PolicyError(
+            f"format_selector must be {MAX_FORMAT_SELECTOR_LENGTH} characters or fewer."
+        )
+    if not _FORMAT_SELECTOR_RE.match(value):
+        raise PolicyError("format_selector contains unsupported characters.")
+    return value
 
 
 def _validate_audio_format(audio_format: str) -> str:
