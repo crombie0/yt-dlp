@@ -60,6 +60,8 @@ class JobRecord:
             "files": self.files,
             "result": self.result,
             "error": self.error,
+            "cancel_requested": self.cancel_event.is_set()
+            and self.status in {"queued", "running"},
         }
         if include_logs:
             payload["logs"] = self.logs
@@ -244,7 +246,28 @@ def _compact_progress(progress: dict[str, Any]) -> dict[str, Any]:
         "elapsed",
         "tmpfilename",
     }
-    return {key: _json_safe(progress.get(key)) for key in keys if key in progress}
+    compact = {key: _json_safe(progress.get(key)) for key in keys if key in progress}
+
+    info = progress.get("info_dict")
+    if isinstance(info, dict):
+        safe_info = {
+            key: _json_safe(info.get(key))
+            for key in {
+                "id",
+                "title",
+                "webpage_url",
+                "extractor",
+                "extractor_key",
+                "playlist_index",
+                "playlist_count",
+                "playlist_title",
+            }
+            if key in info
+        }
+        if safe_info:
+            compact["info"] = safe_info
+
+    return compact
 
 
 def _json_safe(value: Any) -> Any:

@@ -199,6 +199,7 @@ def create_server(
         egress_profile: str | None = None,
         country_code: str | None = None,
         country: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
         selected_policy, egress_selection = _request_policy(
             egress_profile=egress_profile,
@@ -216,6 +217,7 @@ def create_server(
             subtitle_format=subtitle_format,
             output_template=output_template,
             playlist_items=playlist_items,
+            allow_live=allow_live,
         )
 
         def run(context):
@@ -229,6 +231,7 @@ def create_server(
                 subtitle_format=subtitle_format,
                 output_template=output_template,
                 playlist_items=playlist_items,
+                allow_live=allow_live,
             )
             result["egress_selection"] = egress_selection
             return result
@@ -377,6 +380,7 @@ def create_server(
         egress_profile: str | None = None,
         country_code: str | None = None,
         country: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
         """Check local policy, egress, archive, and output readiness before downloading."""
         try:
@@ -394,6 +398,7 @@ def create_server(
                 egress_profile=egress_profile,
                 country_code=country_code,
                 country=country,
+                allow_live=allow_live,
             )
         except Exception as exc:
             return to_error_payload(exc)
@@ -699,8 +704,14 @@ def create_server(
         egress_profile: str | None = None,
         country_code: str | None = None,
         country: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
-        """Start an asynchronous download job and return its job_id."""
+        """Start an asynchronous download job and return its job_id.
+
+        Live streams and streams that just ended (live_status=post_live) are
+        rejected with LIVE_NOT_READY unless allow_live=true, because their
+        fragments are not available until the platform finishes processing.
+        """
         try:
             return _start_download_job(
                 url=url,
@@ -714,6 +725,7 @@ def create_server(
                 egress_profile=egress_profile,
                 country_code=country_code,
                 country=country,
+                allow_live=allow_live,
             )
         except Exception as exc:
             return to_error_payload(exc)
@@ -727,6 +739,7 @@ def create_server(
         egress_profile: str | None = None,
         country_code: str | None = None,
         country: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
         """Start an asynchronous audio-only download job."""
         try:
@@ -739,6 +752,7 @@ def create_server(
                 egress_profile=egress_profile,
                 country_code=country_code,
                 country=country,
+                allow_live=allow_live,
             )
         except Exception as exc:
             return to_error_payload(exc)

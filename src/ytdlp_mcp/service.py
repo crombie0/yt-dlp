@@ -11,7 +11,19 @@ from typing import Any
 from . import __version__
 from .diagnostics import build_environment_diagnostics
 from .egress_health import EgressHealthStore, classify_failure
-from .errors import DependencyError, DownloadError, JobCancelledError
+from .errors import (
+    DependencyError,
+    DownloadError,
+    IncompleteDownloadError,
+    LiveNotReadyError,
+    YtdlpMcpError,
+)
+from .integrity import (
+    DurationProbe,
+    probe_media_duration,
+    remove_archive_entries,
+    verify_media_duration,
+)
 from .jobs import JobContext
 from .options import (
     build_download_options,
@@ -21,11 +33,26 @@ from .options import (
 )
 from .policy import Policy, validate_url
 
+# live_status values for which fragments are not reliably available yet.
+BLOCKED_LIVE_STATUSES = {"is_live", "post_live"}
+LIVE_RETRY_AFTER_SECONDS = 6 * 3600
+
 
 class YtdlpService:
-    def __init__(self, policy: Policy, *, egress_health: EgressHealthStore | None = None):
+    def __init__(
+        self,
+        policy: Policy,
+        *,
+        egress_health: EgressHealthStore | None = None,
+        duration_probe: DurationProbe | None = None,
+    ):
         self._policy = policy
         self._egress_health = egress_health
+        self._duration_probe: DurationProbe = duration_probe or (
+            lambda path: probe_media_duration(
+                path, ffmpeg_location=policy.resolved_ffmpeg_location
+            )
+        )
 
     def versions(self) -> dict[str, Any]:
         yt_dlp_version: str | None = None
@@ -40,7 +67,8 @@ class YtdlpService:
             "python": sys.version.split()[0],
             "mcp": _package_version("mcp"),
             "yt_dlp": yt_dlp_version,
-            "ffmpeg": _ffmpeg_version(),
+            "ffmpeg": _ffmpeg_version(self._policy.resolved_ffmpeg_location),
+            "js_runtimes": _js_runtime_versions(self._policy.js_runtimes),
         }
 
     def diagnostics(self) -> dict[str, Any]:
@@ -78,6 +106,7 @@ class YtdlpService:
         subtitle_format: str = "best",
         output_template: str | None = None,
         playlist_items: str | None = None,
+        allow_live: bool = False,
     ) -> None:
         validated_url = validate_url(url, self._policy)
         self._enforce_egress_available(validated_url)
@@ -104,6 +133,7 @@ class YtdlpService:
         subtitle_format: str = "best",
         output_template: str | None = None,
         playlist_items: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
         context.check_cancelled()
         validated_url = validate_url(url, self._policy)
@@ -132,12 +162,15 @@ class YtdlpService:
             progress_hook=progress_hook,
             logger=logger,
         )
+        if not allow_live:
+            options["match_filter"] = _reject_live_media
 
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(validated_url, download=True)
                 sanitized = ydl.sanitize_info(info)
-        except JobCancelledError:
+        except YtdlpMcpError:
+            # Our own errors (cancellation, live gate) carry their own codes.
             raise
         except Exception as exc:
             self._record_egress_failure(validated_url, exc)
@@ -147,12 +180,56 @@ class YtdlpService:
             self._policy,
             seen_files | _candidate_files_from_info(sanitized),
         )
+        integrity = self._verify_integrity(context, kind, files, sanitized)
         return {
             "ok": True,
             "kind": kind,
             "files": files,
             "info": _compact_info(sanitized),
+            "integrity": integrity,
         }
+
+    def _verify_integrity(
+        self,
+        context: JobContext,
+        kind: str,
+        files: list[str],
+        info: dict[str, Any],
+    ) -> dict[str, Any]:
+        if kind not in {"video", "audio"}:
+            return {"checked": False, "reason": "not media"}
+        expected = info.get("duration")
+        try:
+            expected_duration = float(expected) if expected is not None else None
+        except (TypeError, ValueError):
+            expected_duration = None
+        try:
+            report = verify_media_duration(
+                files,
+                expected_duration=expected_duration,
+                probe=self._duration_probe,
+            )
+        except IncompleteDownloadError as exc:
+            removed = remove_archive_entries(
+                self._policy.resolved_download_archive_path,
+                extractor_key=info.get("extractor_key") or info.get("extractor"),
+                media_id=info.get("id"),
+            )
+            context.append_log(
+                "error",
+                "Download is incomplete: "
+                f"{exc.detail}. Renamed {len(exc.renamed_files)} file(s) with '.incomplete' "
+                f"and removed {removed} archive entr{'y' if removed == 1 else 'ies'} so the "
+                "media can be retried.",
+            )
+            raise
+        if report.get("checked"):
+            context.append_log(
+                "debug",
+                f"Integrity check passed: {len(report['files'])} file(s) match the "
+                f"reported duration of {report['expected_duration']:.0f}s.",
+            )
+        return report
 
     def _enforce_egress_available(self, url: str) -> None:
         if self._egress_health is not None:
@@ -173,17 +250,44 @@ class YtdlpService:
 
 
 class _JobLogger:
+    """yt-dlp logger that also honours cancellation.
+
+    yt-dlp only invokes progress hooks when bytes move, so a worker stuck in a
+    fragment-retry loop would never notice a cancel request. Every log line is
+    another chance to stop.
+    """
+
     def __init__(self, context: JobContext):
         self._context = context
 
     def debug(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("debug", message)
 
     def warning(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("warning", message)
 
     def error(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("error", message)
+
+
+def _reject_live_media(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
+    """yt-dlp match_filter: refuse live or post-live media before downloading."""
+    if incomplete:
+        return None
+    live_status = info.get("live_status")
+    if live_status in BLOCKED_LIVE_STATUSES:
+        title = info.get("title") or info.get("id") or "media"
+        raise LiveNotReadyError(
+            f"'{title}' is not ready to download (live_status={live_status}). "
+            "Live streams and just-finished streams are still being processed by the "
+            "platform, so fragments are missing. Retry later (typically a few hours "
+            "after the stream ended) or pass allow_live=true to force it.",
+            detail=f"live_status={live_status}; retry_after_seconds={LIVE_RETRY_AFTER_SECONDS}",
+        )
+    return None
 
 
 def _load_yt_dlp() -> Any:
@@ -196,12 +300,13 @@ def _load_yt_dlp() -> Any:
         ) from exc
 
 
-def _ffmpeg_version() -> str | None:
-    if not shutil.which("ffmpeg"):
+def _ffmpeg_version(ffmpeg_location: Path | None = None) -> str | None:
+    executable = _tool_executable("ffmpeg", ffmpeg_location)
+    if executable is None:
         return None
     try:
         result = subprocess.run(
-            ["ffmpeg", "-version"],
+            [str(executable), "-version"],
             check=False,
             capture_output=True,
             text=True,
@@ -211,6 +316,39 @@ def _ffmpeg_version() -> str | None:
         return None
     first_line = result.stdout.splitlines()[0] if result.stdout else ""
     return first_line or None
+
+
+def _js_runtime_versions(runtimes: tuple[str, ...]) -> dict[str, str | None]:
+    versions: dict[str, str | None] = {}
+    for runtime in runtimes or ("deno",):
+        name, _, location = runtime.partition(":")
+        executable = _tool_executable(name, Path(location).expanduser() if location else None)
+        versions[name.lower()] = _runtime_version(executable) if executable else None
+    return versions
+
+
+def _runtime_version(executable: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            [str(executable), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    return first_line or None
+
+
+def _tool_executable(name: str, location: Path | None) -> Path | None:
+    if location is not None:
+        resolved = location.expanduser().resolve()
+        candidate = resolved / name if resolved.is_dir() else resolved
+        return candidate if candidate.exists() else None
+    path = shutil.which(name)
+    return Path(path) if path else None
 
 
 def _package_version(package: str) -> str | None:

@@ -29,6 +29,7 @@ def build_download_preflight(
     egress_profile: str | None = None,
     country_code: str | None = None,
     country: str | None = None,
+    allow_live: bool = False,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     blockers: list[str] = []
@@ -84,10 +85,25 @@ def build_download_preflight(
             output_template=output_template,
             playlist_items=playlist_items,
         )
+        download_plan["allow_live"] = allow_live
         _add_check(checks, "download_options", "pass", "Download parameters are valid.")
     except PolicyError as exc:
         blockers.append(str(exc))
         _add_check(checks, "download_options", "fail", str(exc))
+
+    if allow_live:
+        live_detail = (
+            "Live and post-live media will be downloaded even if fragments are incomplete."
+        )
+        warnings.append(live_detail)
+        _add_check(checks, "live_policy", "warn", live_detail)
+    else:
+        _add_check(
+            checks,
+            "live_policy",
+            "pass",
+            "Live and post-live (still processing) media will be rejected with LIVE_NOT_READY.",
+        )
 
     output = _output_status(policy.resolved_output_root)
     if output["status"] == "fail":
