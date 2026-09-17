@@ -10,6 +10,8 @@ from typing import Any
 from .errors import PolicyError
 from .policy import (
     DEFAULT_EGRESS_COOLDOWN_SECONDS,
+    DEFAULT_LIVE_WAIT_INTERVAL_SECONDS,
+    DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS,
     DEFAULT_MAX_CONCURRENT_JOBS,
     DEFAULT_MAX_LOG_LINES,
     DEFAULT_MAX_PLAYLIST_ITEMS,
@@ -23,6 +25,9 @@ POLICY_KEYS = {
     "job_db_path",
     "egress_state_path",
     "download_archive_path",
+    "ffmpeg_location",
+    "js_runtimes",
+    "remote_components",
     "proxy",
     "require_proxy",
     "active_egress_profile",
@@ -34,12 +39,17 @@ POLICY_KEYS = {
     "max_playlist_items",
     "max_concurrent_jobs",
     "max_log_lines",
+    "live_wait_interval_seconds",
+    "live_wait_timeout_seconds",
 }
 ENV_OVERRIDES = {
     "output_root": "YTDLP_MCP_OUTPUT_ROOT",
     "job_db_path": "YTDLP_MCP_JOB_DB_PATH",
     "egress_state_path": "YTDLP_MCP_EGRESS_STATE_PATH",
     "download_archive_path": "YTDLP_MCP_DOWNLOAD_ARCHIVE_PATH",
+    "ffmpeg_location": "YTDLP_MCP_FFMPEG_LOCATION",
+    "js_runtimes": "YTDLP_MCP_JS_RUNTIMES",
+    "remote_components": "YTDLP_MCP_REMOTE_COMPONENTS",
     "proxy": "YTDLP_MCP_PROXY",
     "require_proxy": "YTDLP_MCP_REQUIRE_PROXY",
     "active_egress_profile": "YTDLP_MCP_ACTIVE_EGRESS_PROFILE",
@@ -50,6 +60,8 @@ ENV_OVERRIDES = {
     "max_playlist_items": "YTDLP_MCP_MAX_PLAYLIST_ITEMS",
     "max_concurrent_jobs": "YTDLP_MCP_MAX_CONCURRENT_JOBS",
     "max_log_lines": "YTDLP_MCP_MAX_LOG_LINES",
+    "live_wait_interval_seconds": "YTDLP_MCP_LIVE_WAIT_INTERVAL_SECONDS",
+    "live_wait_timeout_seconds": "YTDLP_MCP_LIVE_WAIT_TIMEOUT_SECONDS",
 }
 
 
@@ -87,6 +99,9 @@ def load_configured_policy(
         "job_db_path": None,
         "egress_state_path": None,
         "download_archive_path": None,
+        "ffmpeg_location": None,
+        "js_runtimes": [],
+        "remote_components": [],
         "proxy": None,
         "require_proxy": False,
         "active_egress_profile": None,
@@ -98,6 +113,8 @@ def load_configured_policy(
         "max_playlist_items": DEFAULT_MAX_PLAYLIST_ITEMS,
         "max_concurrent_jobs": DEFAULT_MAX_CONCURRENT_JOBS,
         "max_log_lines": DEFAULT_MAX_LOG_LINES,
+        "live_wait_interval_seconds": DEFAULT_LIVE_WAIT_INTERVAL_SECONDS,
+        "live_wait_timeout_seconds": DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS,
     }
     values.update(file_values)
 
@@ -118,6 +135,9 @@ def load_configured_policy(
             values["download_archive_path"],
             "download_archive_path",
         ),
+        ffmpeg_location=_optional_path_value(values["ffmpeg_location"], "ffmpeg_location"),
+        js_runtimes=_list_value(values["js_runtimes"], "js_runtimes"),
+        remote_components=_list_value(values["remote_components"], "remote_components"),
         proxy=_optional_string_value(values["proxy"], "proxy"),
         require_proxy=_bool_value(values["require_proxy"], "require_proxy"),
         active_egress_profile=_optional_string_value(
@@ -135,6 +155,12 @@ def load_configured_policy(
         max_playlist_items=_int_value(values["max_playlist_items"], "max_playlist_items"),
         max_concurrent_jobs=_int_value(values["max_concurrent_jobs"], "max_concurrent_jobs"),
         max_log_lines=_int_value(values["max_log_lines"], "max_log_lines"),
+        live_wait_interval_seconds=_float_value(
+            values["live_wait_interval_seconds"], "live_wait_interval_seconds"
+        ),
+        live_wait_timeout_seconds=_float_value(
+            values["live_wait_timeout_seconds"], "live_wait_timeout_seconds"
+        ),
     )
     _validate_positive_policy(policy)
     source["effective_policy"] = policy.as_dict()
@@ -195,6 +221,15 @@ def _bool_value(value: Any, key: str) -> bool:
     raise PolicyError(f"{key} must be a boolean.")
 
 
+def _float_value(value: Any, key: str) -> float:
+    if isinstance(value, bool):
+        raise PolicyError(f"{key} must be a number.")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise PolicyError(f"{key} must be a number.") from exc
+
+
 def _int_value(value: Any, key: str) -> int:
     if isinstance(value, bool):
         raise PolicyError(f"{key} must be an integer.")
@@ -233,3 +268,7 @@ def _validate_positive_policy(policy: Policy) -> None:
         raise PolicyError("max_log_lines must be at least 1.")
     if policy.egress_cooldown_seconds < 1:
         raise PolicyError("egress_cooldown_seconds must be at least 1.")
+    if policy.live_wait_interval_seconds <= 0:
+        raise PolicyError("live_wait_interval_seconds must be greater than 0.")
+    if policy.live_wait_timeout_seconds <= 0:
+        raise PolicyError("live_wait_timeout_seconds must be greater than 0.")

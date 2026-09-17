@@ -5,6 +5,7 @@ import importlib.metadata
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,9 +50,7 @@ class YtdlpService:
         self._policy = policy
         self._egress_health = egress_health
         self._duration_probe: DurationProbe = duration_probe or (
-            lambda path: probe_media_duration(
-                path, ffmpeg_location=policy.resolved_ffmpeg_location
-            )
+            lambda path: probe_media_duration(path, ffmpeg_location=policy.resolved_ffmpeg_location)
         )
 
     def versions(self) -> dict[str, Any]:
@@ -86,6 +85,45 @@ class YtdlpService:
         except Exception as exc:
             self._record_egress_failure(validated_url, exc)
             raise DownloadError("yt-dlp failed while probing the URL.", detail=str(exc)) from exc
+
+    def is_vod_ready(self, url: str, context: JobContext) -> bool:
+        """Probe the URL and report whether it is safe to download now.
+
+        Live (``is_live``) and just-ended (``post_live``) media return False and
+        the job progress is updated so the user can see what is being waited
+        for. Anything else (``was_live``, ``not_live``, unknown) returns True.
+        """
+        context.check_cancelled()
+        info = self.probe(url)
+        live_status = info.get("live_status")
+        ready = live_status not in BLOCKED_LIVE_STATUSES
+        previous = context.store.get(context.job_id).progress or {}
+        checks = int(previous.get("checks") or 0) + 1
+        first_check_at = float(previous.get("first_check_at") or time.time())
+        now = time.time()
+        progress: dict[str, Any] = {
+            "status": "vod_ready" if ready else "waiting_for_vod",
+            "live_status": live_status,
+            "title": info.get("title"),
+            "checks": checks,
+            "first_check_at": first_check_at,
+            "waited_seconds": int(now - first_check_at),
+            "next_check_at": None
+            if ready
+            else now + float(self._policy.live_wait_interval_seconds),
+        }
+        context.store.update_progress(context.job_id, progress)
+        if not ready:
+            context.append_log(
+                "info",
+                f"live_status={live_status}; VOD not ready yet (check #{checks}). "
+                f"Rechecking in {int(self._policy.live_wait_interval_seconds)}s.",
+            )
+        elif checks > 1:
+            context.append_log(
+                "info", f"live_status={live_status}; VOD is ready after {checks} checks."
+            )
+        return ready
 
     def list_formats(self, url: str, *, playlist_items: str | None = None) -> dict[str, Any]:
         info = self.probe(url, playlist_items=playlist_items)

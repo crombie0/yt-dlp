@@ -200,6 +200,7 @@ def create_server(
         country_code: str | None = None,
         country: str | None = None,
         allow_live: bool = False,
+        wait_for_vod: bool = True,
     ) -> dict[str, Any]:
         selected_policy, egress_selection = _request_policy(
             egress_profile=egress_profile,
@@ -236,13 +237,25 @@ def create_server(
             result["egress_selection"] = egress_selection
             return result
 
-        record = jobs.submit(kind, run)
+        wait_until = None
+        if wait_for_vod and not allow_live:
+            # Live / just-ended streams: poll until the VOD is processed, then download.
+            def wait_until(context):
+                return selected_service.is_vod_ready(url, context)
+
+        record = jobs.submit(kind, run, wait_until=wait_until)
         return {
             "ok": True,
             "job_id": record.job_id,
+            "status": record.status,
             "status_resource": f"ytdlp://jobs/{record.job_id}/status",
             "log_resource": f"ytdlp://jobs/{record.job_id}/log",
             "egress_selection": egress_selection,
+            "live_policy": (
+                "allow_live" if allow_live
+                else "wait_for_vod" if wait_for_vod
+                else "reject_live"
+            ),
         }
 
     @mcp.tool(annotations=read_only_local)
@@ -705,12 +718,17 @@ def create_server(
         country_code: str | None = None,
         country: str | None = None,
         allow_live: bool = False,
+        wait_for_vod: bool = True,
     ) -> dict[str, Any]:
         """Start an asynchronous download job and return its job_id.
 
-        Live streams and streams that just ended (live_status=post_live) are
-        rejected with LIVE_NOT_READY unless allow_live=true, because their
-        fragments are not available until the platform finishes processing.
+        Live streams and streams that just ended (live_status=post_live) have
+        unreliable fragments until the platform finishes processing. By default
+        (wait_for_vod=true) such a job starts in status "waiting", re-checks the
+        video periodically and downloads automatically once it becomes a normal
+        VOD; get_job_status shows progress.live_status and next_check_at.
+        wait_for_vod=false fails fast with LIVE_NOT_READY; allow_live=true
+        downloads immediately regardless (may be truncated).
         """
         try:
             return _start_download_job(
@@ -726,6 +744,7 @@ def create_server(
                 country_code=country_code,
                 country=country,
                 allow_live=allow_live,
+                wait_for_vod=wait_for_vod,
             )
         except Exception as exc:
             return to_error_payload(exc)
@@ -740,8 +759,9 @@ def create_server(
         country_code: str | None = None,
         country: str | None = None,
         allow_live: bool = False,
+        wait_for_vod: bool = True,
     ) -> dict[str, Any]:
-        """Start an asynchronous audio-only download job."""
+        """Start an asynchronous audio-only download job (same live handling as start_download)."""
         try:
             return _start_download_job(
                 url=url,
@@ -753,6 +773,7 @@ def create_server(
                 country_code=country_code,
                 country=country,
                 allow_live=allow_live,
+                wait_for_vod=wait_for_vod,
             )
         except Exception as exc:
             return to_error_payload(exc)

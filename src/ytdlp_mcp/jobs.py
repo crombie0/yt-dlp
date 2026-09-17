@@ -14,6 +14,12 @@ from .job_repository import SQLiteJobRepository
 from .policy import Policy
 
 JobCallable = Callable[["JobContext"], dict[str, Any]]
+# Returns True once the job may start (e.g. a live stream's VOD is ready).
+WaitCallable = Callable[["JobContext"], bool]
+ACTIVE_STATUSES = {"queued", "running"}
+UNFINISHED_STATUSES = {"waiting", "queued", "running"}
+# Consecutive readiness-check failures tolerated while waiting for a VOD.
+MAX_CONSECUTIVE_WAIT_ERRORS = 3
 
 
 @dataclass(slots=True)
@@ -60,8 +66,7 @@ class JobRecord:
             "files": self.files,
             "result": self.result,
             "error": self.error,
-            "cancel_requested": self.cancel_event.is_set()
-            and self.status in {"queued", "running"},
+            "cancel_requested": self.cancel_event.is_set() and self.status in UNFINISHED_STATUSES,
         }
         if include_logs:
             payload["logs"] = self.logs
@@ -81,13 +86,26 @@ class JobStore:
         )
         self._restore()
 
-    def submit(self, kind: str, fn: JobCallable) -> JobRecord:
+    def submit(
+        self,
+        kind: str,
+        fn: JobCallable,
+        *,
+        wait_until: WaitCallable | None = None,
+    ) -> JobRecord:
+        """Queue ``fn`` as a job.
+
+        With ``wait_until`` the job starts in status ``waiting`` and a
+        lightweight thread polls the predicate (every
+        ``live_wait_interval_seconds``) without occupying a download worker.
+        Once it returns True the job is queued on the executor as usual.
+        """
         job_id = uuid.uuid4().hex
         now = time.time()
         record = JobRecord(
             job_id=job_id,
             kind=kind,
-            status="queued",
+            status="waiting" if wait_until is not None else "queued",
             created_at=now,
             updated_at=now,
         )
@@ -96,10 +114,103 @@ class JobStore:
             self._records[job_id] = record
             self._persist(record)
 
+        if wait_until is not None:
+            thread = threading.Thread(
+                target=self._wait_then_queue,
+                args=(job_id, fn, wait_until),
+                name=f"ytdlp-wait-{job_id[:8]}",
+                daemon=True,
+            )
+            thread.start()
+            return record
+
+        self._queue(job_id, fn)
+        return record
+
+    def _queue(self, job_id: str, fn: JobCallable) -> None:
+        with self._lock:
+            record = self.get(job_id)
+            record.status = "queued"
+            record.updated_at = time.time()
+            self._persist(record)
         future = self._executor.submit(self._run, job_id, fn)
         with self._lock:
             record.future = future
-        return record
+
+    def _wait_then_queue(self, job_id: str, fn: JobCallable, wait_until: WaitCallable) -> None:
+        record = self.get(job_id)
+        context = JobContext(job_id=job_id, cancel_event=record.cancel_event, store=self)
+        interval = float(self._policy.live_wait_interval_seconds)
+        deadline = time.time() + float(self._policy.live_wait_timeout_seconds)
+        checks = 0
+        consecutive_errors = 0
+        while True:
+            if record.cancel_event.is_set():
+                self._finish_wait(
+                    job_id, "cancelled", "JOB_CANCELLED", "The job was cancelled while waiting."
+                )
+                return
+            checks += 1
+            try:
+                ready = bool(wait_until(context))
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                code = getattr(exc, "code", None) or exc.__class__.__name__
+                detail = getattr(exc, "detail", None)
+                # A failure on the very first check means the URL itself is bad;
+                # later failures are usually transient (network, rate limit) and
+                # must not throw away a multi-hour wait unless they persist.
+                if checks == 1 or consecutive_errors >= MAX_CONSECUTIVE_WAIT_ERRORS:
+                    self._finish_wait(job_id, "failed", code, str(exc), detail=detail)
+                    return
+                self.append_log(
+                    job_id,
+                    "warning",
+                    f"Readiness check #{checks} failed ({code}: {exc}); "
+                    f"retrying ({consecutive_errors}/{MAX_CONSECUTIVE_WAIT_ERRORS}).",
+                )
+                ready = False
+            if ready:
+                self.append_log(
+                    job_id, "info", f"Wait finished after {checks} check(s); queueing download."
+                )
+                self._queue(job_id, fn)
+                return
+            if time.time() >= deadline:
+                self._finish_wait(
+                    job_id,
+                    "failed",
+                    "WAIT_TIMEOUT",
+                    f"Gave up waiting after {checks} check(s) "
+                    f"({int(self._policy.live_wait_timeout_seconds)}s); "
+                    "the media never became ready.",
+                )
+                return
+            # Sleep in short slices so a cancel request is honoured promptly.
+            wake_at = time.time() + interval
+            while time.time() < wake_at:
+                if record.cancel_event.is_set():
+                    break
+                time.sleep(min(1.0, max(0.0, wake_at - time.time())))
+
+    def _finish_wait(
+        self,
+        job_id: str,
+        status: str,
+        code: str,
+        message: str,
+        *,
+        detail: str | None = None,
+    ) -> None:
+        with self._lock:
+            record = self.get(job_id)
+            record.status = status
+            record.error = {"code": code, "message": message}
+            if detail:
+                record.error["detail"] = _redact(str(detail))
+            record.updated_at = time.time()
+            self._persist(record)
 
     def get(self, job_id: str) -> JobRecord:
         with self._lock:
@@ -126,9 +237,7 @@ class JobStore:
     def active_count(self) -> int:
         with self._lock:
             return sum(
-                1
-                for record in self._records.values()
-                if record.status in {"queued", "running"}
+                1 for record in self._records.values() if record.status in {"queued", "running"}
             )
 
     def update_progress(self, job_id: str, progress: dict[str, Any]) -> None:
@@ -188,7 +297,16 @@ class JobStore:
             with self._lock:
                 record = self.get(job_id)
                 record.status = "failed"
-                record.error = {"code": exc.__class__.__name__, "message": str(exc)}
+                # Our own errors carry a stable public code (LIVE_NOT_READY, ...);
+                # anything else falls back to the exception class name.
+                error: dict[str, Any] = {
+                    "code": getattr(exc, "code", None) or exc.__class__.__name__,
+                    "message": str(exc),
+                }
+                detail = getattr(exc, "detail", None)
+                if detail:
+                    error["detail"] = _redact(str(detail))
+                record.error = error
                 record.updated_at = time.time()
                 self._persist(record)
             raise
@@ -212,7 +330,7 @@ class JobStore:
         with self._lock:
             for payload in self._repository.load_all():
                 record = _record_from_payload(payload)
-                if record.status in {"queued", "running"}:
+                if record.status in UNFINISHED_STATUSES:
                     record.status = "failed"
                     record.error = {
                         "code": "JOB_INTERRUPTED",
@@ -245,6 +363,13 @@ def _compact_progress(progress: dict[str, Any]) -> dict[str, Any]:
         "eta",
         "elapsed",
         "tmpfilename",
+        # waiting-for-VOD bookkeeping (see YtdlpService.is_vod_ready)
+        "live_status",
+        "title",
+        "checks",
+        "first_check_at",
+        "waited_seconds",
+        "next_check_at",
     }
     compact = {key: _json_safe(progress.get(key)) for key in keys if key in progress}
 

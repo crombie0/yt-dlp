@@ -16,6 +16,10 @@ DEFAULT_MAX_PLAYLIST_ITEMS = 20
 DEFAULT_MAX_CONCURRENT_JOBS = 2
 DEFAULT_MAX_LOG_LINES = 200
 DEFAULT_EGRESS_COOLDOWN_SECONDS = 3600
+# Live/post-live media: how often to re-check whether the VOD is ready, and
+# how long a job may wait in total before giving up.
+DEFAULT_LIVE_WAIT_INTERVAL_SECONDS = 600.0
+DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS = 36 * 3600.0
 EGRESS_PROFILE_TYPES = {"proxy", "external_vpn"}
 EGRESS_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -80,6 +84,9 @@ class Policy:
     job_db_path: Path | None = None
     egress_state_path: Path | None = None
     download_archive_path: Path | None = None
+    ffmpeg_location: Path | None = None
+    js_runtimes: tuple[str, ...] = ()
+    remote_components: tuple[str, ...] = ()
     proxy: str | None = None
     require_proxy: bool = False
     active_egress_profile: str | None = None
@@ -91,6 +98,8 @@ class Policy:
     max_playlist_items: int = DEFAULT_MAX_PLAYLIST_ITEMS
     max_concurrent_jobs: int = DEFAULT_MAX_CONCURRENT_JOBS
     max_log_lines: int = DEFAULT_MAX_LOG_LINES
+    live_wait_interval_seconds: float = DEFAULT_LIVE_WAIT_INTERVAL_SECONDS
+    live_wait_timeout_seconds: float = DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "output_root", Path(self.output_root))
@@ -100,6 +109,14 @@ class Policy:
             object.__setattr__(self, "egress_state_path", Path(self.egress_state_path))
         if self.download_archive_path is not None:
             object.__setattr__(self, "download_archive_path", Path(self.download_archive_path))
+        if self.ffmpeg_location is not None:
+            object.__setattr__(self, "ffmpeg_location", Path(self.ffmpeg_location))
+        object.__setattr__(self, "js_runtimes", normalize_js_runtimes(self.js_runtimes))
+        object.__setattr__(
+            self,
+            "remote_components",
+            normalize_remote_components(self.remote_components),
+        )
         profiles = normalize_egress_profiles(self.egress_profiles)
         object.__setattr__(self, "egress_profiles", profiles)
 
@@ -121,6 +138,9 @@ class Policy:
             job_db_path=_env_path("YTDLP_MCP_JOB_DB_PATH"),
             egress_state_path=_env_path("YTDLP_MCP_EGRESS_STATE_PATH"),
             download_archive_path=_env_path("YTDLP_MCP_DOWNLOAD_ARCHIVE_PATH"),
+            ffmpeg_location=_env_path("YTDLP_MCP_FFMPEG_LOCATION"),
+            js_runtimes=_env_list("YTDLP_MCP_JS_RUNTIMES"),
+            remote_components=_env_list("YTDLP_MCP_REMOTE_COMPONENTS"),
             proxy=_env_optional_string("YTDLP_MCP_PROXY"),
             require_proxy=_env_bool("YTDLP_MCP_REQUIRE_PROXY", default=False),
             active_egress_profile=_env_optional_string("YTDLP_MCP_ACTIVE_EGRESS_PROFILE"),
@@ -147,6 +167,14 @@ class Policy:
                 default=DEFAULT_MAX_LOG_LINES,
                 minimum=1,
             ),
+            live_wait_interval_seconds=_env_float(
+                "YTDLP_MCP_LIVE_WAIT_INTERVAL_SECONDS",
+                default=DEFAULT_LIVE_WAIT_INTERVAL_SECONDS,
+            ),
+            live_wait_timeout_seconds=_env_float(
+                "YTDLP_MCP_LIVE_WAIT_TIMEOUT_SECONDS",
+                default=DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS,
+            ),
         )
 
     @property
@@ -164,6 +192,11 @@ class Policy:
             "download_archive_path": (
                 str(download_archive_path) if download_archive_path else None
             ),
+            "ffmpeg_location": (
+                str(self.resolved_ffmpeg_location) if self.resolved_ffmpeg_location else None
+            ),
+            "js_runtimes": list(self.js_runtimes),
+            "remote_components": list(self.remote_components),
             "proxy": redact_proxy_url(self.proxy),
             "require_proxy": self.require_proxy,
             "active_egress_profile": self.active_egress_profile,
@@ -175,6 +208,8 @@ class Policy:
             "max_playlist_items": self.max_playlist_items,
             "max_concurrent_jobs": self.max_concurrent_jobs,
             "max_log_lines": self.max_log_lines,
+            "live_wait_interval_seconds": self.live_wait_interval_seconds,
+            "live_wait_timeout_seconds": self.live_wait_timeout_seconds,
         }
 
     @property
@@ -194,6 +229,12 @@ class Policy:
         if self.download_archive_path is None:
             return None
         return self.download_archive_path.expanduser().resolve()
+
+    @property
+    def resolved_ffmpeg_location(self) -> Path | None:
+        if self.ffmpeg_location is None:
+            return None
+        return self.ffmpeg_location.expanduser().resolve()
 
     def active_egress(self) -> EgressProfile | None:
         return _find_egress_profile(self.egress_profiles, self.active_egress_profile)
@@ -245,6 +286,66 @@ def normalize_domain_list(domains: object) -> tuple[str, ...]:
         if domain and domain not in seen:
             normalized.append(domain)
             seen.add(domain)
+    return tuple(normalized)
+
+
+def normalize_js_runtimes(runtimes: object) -> tuple[str, ...]:
+    if runtimes is None:
+        return ()
+    if isinstance(runtimes, str):
+        candidates = [item.strip() for item in runtimes.split(",")]
+    else:
+        try:
+            candidates = list(runtimes)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise PolicyError(
+                "js_runtimes must be a list of runtime names or runtime:path values."
+            ) from exc
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            raise PolicyError("js_runtimes must be a list of strings.")
+        value = candidate.strip()
+        if not value:
+            continue
+        runtime_name = value.split(":", 1)[0].strip().lower()
+        if not runtime_name or any(
+            ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for ch in runtime_name
+        ):
+            raise PolicyError("js_runtimes entries must look like 'deno' or 'deno:/path'.")
+        key = value.lower()
+        if key not in seen:
+            normalized.append(value)
+            seen.add(key)
+    return tuple(normalized)
+
+
+def normalize_remote_components(components: object) -> tuple[str, ...]:
+    if components is None:
+        return ()
+    if isinstance(components, str):
+        candidates = [item.strip() for item in components.split(",")]
+    else:
+        try:
+            candidates = list(components)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise PolicyError("remote_components must be a list of component names.") from exc
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            raise PolicyError("remote_components must be a list of strings.")
+        value = candidate.strip().lower()
+        if not value:
+            continue
+        if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_:-" for ch in value):
+            raise PolicyError("remote_components entries must look like 'ejs:github'.")
+        if value not in seen:
+            normalized.append(value)
+            seen.add(value)
     return tuple(normalized)
 
 
@@ -540,6 +641,19 @@ def _env_optional_string(name: str) -> str | None:
     value = os.environ.get(name)
     if value is None or not value.strip():
         return None
+    return value
+
+
+def _env_float(name: str, *, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise PolicyError(f"{name} must be a number.") from exc
+    if value <= 0:
+        raise PolicyError(f"{name} must be greater than 0.")
     return value
 
 
