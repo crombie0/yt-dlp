@@ -9,7 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from .errors import JobCancelledError, JobNotFoundError
+from .errors import JobCancelledError, JobNotFoundError, PolicyError
 from .job_repository import SQLiteJobRepository
 from .policy import Policy
 
@@ -52,6 +52,9 @@ class JobRecord:
     logs: list[dict[str, Any]] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     info: dict[str, Any] | None = None
+    # The original tool request (url, kind, options). Persisted so a job that is
+    # still waiting for a VOD can be resumed after the server restarts.
+    request: dict[str, Any] | None = None
     future: Future[dict[str, Any]] | None = field(default=None, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
@@ -66,6 +69,7 @@ class JobRecord:
             "files": self.files,
             "result": self.result,
             "error": self.error,
+            "request": self.request,
             "cancel_requested": self.cancel_event.is_set() and self.status in UNFINISHED_STATUSES,
         }
         if include_logs:
@@ -84,6 +88,8 @@ class JobStore:
             if policy.resolved_job_db_path is not None
             else None
         )
+        # Waiting jobs restored from the DB that still need their wait thread.
+        self._pending_resume: list[str] = []
         self._restore()
 
     def submit(
@@ -92,6 +98,7 @@ class JobStore:
         fn: JobCallable,
         *,
         wait_until: WaitCallable | None = None,
+        request: dict[str, Any] | None = None,
     ) -> JobRecord:
         """Queue ``fn`` as a job.
 
@@ -99,6 +106,8 @@ class JobStore:
         lightweight thread polls the predicate (every
         ``live_wait_interval_seconds``) without occupying a download worker.
         Once it returns True the job is queued on the executor as usual.
+        ``request`` is stored with the job so a waiting job can be rebuilt and
+        resumed after a server restart (see :meth:`pending_resumes`).
         """
         job_id = uuid.uuid4().hex
         now = time.time()
@@ -108,6 +117,7 @@ class JobStore:
             status="waiting" if wait_until is not None else "queued",
             created_at=now,
             updated_at=now,
+            request=dict(request) if request else None,
         )
 
         with self._lock:
@@ -115,17 +125,44 @@ class JobStore:
             self._persist(record)
 
         if wait_until is not None:
-            thread = threading.Thread(
-                target=self._wait_then_queue,
-                args=(job_id, fn, wait_until),
-                name=f"ytdlp-wait-{job_id[:8]}",
-                daemon=True,
-            )
-            thread.start()
+            self._start_wait_thread(job_id, fn, wait_until)
             return record
 
         self._queue(job_id, fn)
         return record
+
+    def pending_resumes(self) -> list[JobRecord]:
+        """Waiting jobs restored from the DB whose wait thread is not running yet."""
+        with self._lock:
+            return [self._records[job_id] for job_id in self._pending_resume]
+
+    def resume(self, job_id: str, fn: JobCallable, *, wait_until: WaitCallable) -> JobRecord:
+        """Restart the wait thread for a restored waiting job."""
+        with self._lock:
+            record = self.get(job_id)
+            if record.status != "waiting":
+                raise PolicyError(f"Job {job_id} is {record.status}, not waiting.")
+            if job_id in self._pending_resume:
+                self._pending_resume.remove(job_id)
+        self.append_log(job_id, "info", "Resumed waiting for the VOD after a server restart.")
+        self._start_wait_thread(job_id, fn, wait_until)
+        return record
+
+    def fail_pending_resume(self, job_id: str, code: str, message: str) -> None:
+        """Mark a restored waiting job as failed when it cannot be rebuilt."""
+        with self._lock:
+            if job_id in self._pending_resume:
+                self._pending_resume.remove(job_id)
+        self._finish_wait(job_id, "failed", code, message)
+
+    def _start_wait_thread(self, job_id: str, fn: JobCallable, wait_until: WaitCallable) -> None:
+        thread = threading.Thread(
+            target=self._wait_then_queue,
+            args=(job_id, fn, wait_until),
+            name=f"ytdlp-wait-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
 
     def _queue(self, job_id: str, fn: JobCallable) -> None:
         with self._lock:
@@ -141,7 +178,8 @@ class JobStore:
         record = self.get(job_id)
         context = JobContext(job_id=job_id, cancel_event=record.cancel_event, store=self)
         interval = float(self._policy.live_wait_interval_seconds)
-        deadline = time.time() + float(self._policy.live_wait_timeout_seconds)
+        # Counted from job creation so a restart does not extend the total wait.
+        deadline = record.created_at + float(self._policy.live_wait_timeout_seconds)
         checks = 0
         consecutive_errors = 0
         while True:
@@ -256,8 +294,12 @@ class JobStore:
         with self._lock:
             record = self.get(job_id)
             record.logs.append(line)
-            if len(record.logs) > self._policy.max_log_lines:
-                record.logs = record.logs[-self._policy.max_log_lines :]
+            limit = self._policy.max_log_lines
+            if len(record.logs) > limit:
+                # Keep the first lines (extractor/format selection) as well as the
+                # tail, so a flood of fragment messages cannot erase the setup.
+                head = max(1, limit // 5) if limit >= 2 else 0
+                record.logs = record.logs[:head] + record.logs[-(limit - head) :]
             record.updated_at = time.time()
             self._persist(record)
 
@@ -330,7 +372,11 @@ class JobStore:
         with self._lock:
             for payload in self._repository.load_all():
                 record = _record_from_payload(payload)
-                if record.status in UNFINISHED_STATUSES:
+                if record.status == "waiting" and record.request:
+                    # Nothing was downloaded yet; the caller rebuilds the job from
+                    # its stored request and calls resume().
+                    self._pending_resume.append(record.job_id)
+                elif record.status in UNFINISHED_STATUSES:
                     record.status = "failed"
                     record.error = {
                         "code": "JOB_INTERRUPTED",
@@ -429,6 +475,7 @@ def _record_payload(record: JobRecord) -> dict[str, Any]:
         "logs": record.logs,
         "files": record.files,
         "info": record.info,
+        "request": record.request,
     }
 
 
@@ -445,4 +492,5 @@ def _record_from_payload(payload: dict[str, Any]) -> JobRecord:
         logs=list(payload.get("logs") or []),
         files=list(payload.get("files") or []),
         info=payload.get("info") if isinstance(payload.get("info"), dict) else None,
+        request=payload.get("request") if isinstance(payload.get("request"), dict) else None,
     )

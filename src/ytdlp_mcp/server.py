@@ -186,26 +186,27 @@ def create_server(
             return service
         return YtdlpService(policy, egress_health=egress_health)
 
-    def _start_download_job(
-        *,
-        url: str,
-        kind: str = "video",
-        format_selector: str | None = None,
-        audio_format: str = "m4a",
-        subtitle_languages: list[str] | None = None,
-        subtitle_format: str = "best",
-        output_template: str | None = None,
-        playlist_items: str | None = None,
-        egress_profile: str | None = None,
-        country_code: str | None = None,
-        country: str | None = None,
-        allow_live: bool = False,
-        wait_for_vod: bool = True,
-    ) -> dict[str, Any]:
+    def _build_download_job(request: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+        """Validate a download request and build its (run, wait_until, egress) closures.
+
+        ``request`` is the plain dict of tool arguments; it is also what gets
+        persisted with the job so a waiting job can be rebuilt after a restart.
+        """
+        url = str(request["url"])
+        kind = str(request.get("kind") or "video")
+        format_selector = request.get("format_selector")
+        audio_format = str(request.get("audio_format") or "m4a")
+        subtitle_languages = request.get("subtitle_languages")
+        subtitle_format = str(request.get("subtitle_format") or "best")
+        output_template = request.get("output_template")
+        playlist_items = request.get("playlist_items")
+        allow_live = bool(request.get("allow_live", False))
+        wait_for_vod = bool(request.get("wait_for_vod", True))
+
         selected_policy, egress_selection = _request_policy(
-            egress_profile=egress_profile,
-            country_code=country_code,
-            country=country,
+            egress_profile=request.get("egress_profile"),
+            country_code=request.get("country_code"),
+            country=request.get("country"),
             url=url,
         )
         selected_service = _request_service(selected_policy)
@@ -243,7 +244,41 @@ def create_server(
             def wait_until(context):
                 return selected_service.is_vod_ready(url, context)
 
-        record = jobs.submit(kind, run, wait_until=wait_until)
+        return run, wait_until, egress_selection
+
+    def _start_download_job(
+        *,
+        url: str,
+        kind: str = "video",
+        format_selector: str | None = None,
+        audio_format: str = "m4a",
+        subtitle_languages: list[str] | None = None,
+        subtitle_format: str = "best",
+        output_template: str | None = None,
+        playlist_items: str | None = None,
+        egress_profile: str | None = None,
+        country_code: str | None = None,
+        country: str | None = None,
+        allow_live: bool = False,
+        wait_for_vod: bool = True,
+    ) -> dict[str, Any]:
+        request = {
+            "url": url,
+            "kind": kind,
+            "format_selector": format_selector,
+            "audio_format": audio_format,
+            "subtitle_languages": subtitle_languages,
+            "subtitle_format": subtitle_format,
+            "output_template": output_template,
+            "playlist_items": playlist_items,
+            "egress_profile": egress_profile,
+            "country_code": country_code,
+            "country": country,
+            "allow_live": allow_live,
+            "wait_for_vod": wait_for_vod,
+        }
+        run, wait_until, egress_selection = _build_download_job(request)
+        record = jobs.submit(kind, run, wait_until=wait_until, request=request)
         return {
             "ok": True,
             "job_id": record.job_id,
@@ -252,11 +287,31 @@ def create_server(
             "log_resource": f"ytdlp://jobs/{record.job_id}/log",
             "egress_selection": egress_selection,
             "live_policy": (
-                "allow_live" if allow_live
-                else "wait_for_vod" if wait_for_vod
-                else "reject_live"
+                "allow_live" if allow_live else "wait_for_vod" if wait_for_vod else "reject_live"
             ),
         }
+
+    def _resume_waiting_jobs() -> None:
+        """Re-arm wait threads for jobs that were waiting for a VOD when the
+        previous server process stopped. Requests that no longer pass policy
+        (blocked URL, missing egress profile, ...) are failed with their code."""
+        for record in jobs.pending_resumes():
+            try:
+                run, wait_until, _ = _build_download_job(record.request or {})
+                if wait_until is None:
+                    # Stored request no longer asks to wait; just run it.
+                    def wait_until(context):  # noqa: E306
+                        return True
+                jobs.resume(record.job_id, run, wait_until=wait_until)
+            except Exception as exc:
+                code = getattr(exc, "code", None) or exc.__class__.__name__
+                jobs.fail_pending_resume(
+                    record.job_id,
+                    code,
+                    f"Could not resume the waiting job after restart: {exc}",
+                )
+
+    _resume_waiting_jobs()
 
     @mcp.tool(annotations=read_only_local)
     def get_version() -> dict[str, Any]:

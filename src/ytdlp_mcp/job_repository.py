@@ -31,7 +31,8 @@ class SQLiteJobRepository:
                     error_json,
                     logs_json,
                     files_json,
-                    info_json
+                    info_json,
+                    request_json
                 FROM jobs
                 ORDER BY created_at ASC
                 """
@@ -50,6 +51,7 @@ class SQLiteJobRepository:
                 "logs": _loads(row["logs_json"], []),
                 "files": _loads(row["files_json"], []),
                 "info": _loads(row["info_json"], None),
+                "request": _loads(row["request_json"], None),
             }
             for row in rows
         ]
@@ -69,9 +71,10 @@ class SQLiteJobRepository:
                     error_json,
                     logs_json,
                     files_json,
-                    info_json
+                    info_json,
+                    request_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     kind = excluded.kind,
                     status = excluded.status,
@@ -81,7 +84,8 @@ class SQLiteJobRepository:
                     error_json = excluded.error_json,
                     logs_json = excluded.logs_json,
                     files_json = excluded.files_json,
-                    info_json = excluded.info_json
+                    info_json = excluded.info_json,
+                    request_json = excluded.request_json
                 """,
                 (
                     payload["job_id"],
@@ -95,6 +99,7 @@ class SQLiteJobRepository:
                     _dumps(payload.get("logs", [])),
                     _dumps(payload.get("files", [])),
                     _dumps(payload.get("info")),
+                    _dumps(payload.get("request")),
                 ),
             )
 
@@ -113,10 +118,17 @@ class SQLiteJobRepository:
                     error_json TEXT NOT NULL,
                     logs_json TEXT NOT NULL,
                     files_json TEXT NOT NULL,
-                    info_json TEXT NOT NULL
+                    info_json TEXT NOT NULL,
+                    request_json TEXT NOT NULL DEFAULT 'null'
                 )
                 """
             )
+            # Existing databases predate request_json: add it in place.
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            if "request_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE jobs ADD COLUMN request_json TEXT NOT NULL DEFAULT 'null'"
+                )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._path)
