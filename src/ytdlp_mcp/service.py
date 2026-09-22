@@ -179,13 +179,26 @@ class YtdlpService:
         ensure_output_root(self._policy)
         yt_dlp = _load_yt_dlp()
         seen_files: set[str] = set()
+        # yt-dlp reports progress per stream (video, then audio). Track every
+        # stream so the job can also expose the running total across streams.
+        stream_bytes: dict[str, tuple[float, float]] = {}
 
         def progress_hook(progress: dict[str, Any]) -> None:
             context.check_cancelled()
-            context.update_progress(progress)
             filename = progress.get("filename") or progress.get("tmpfilename")
             if filename:
                 seen_files.add(str(filename))
+                downloaded = _number(progress.get("downloaded_bytes"))
+                total = (
+                    _number(progress.get("total_bytes"))
+                    or _number(progress.get("total_bytes_estimate"))
+                    or downloaded
+                )
+                stream_bytes[str(filename)] = (downloaded, total)
+            snapshot = dict(progress)
+            snapshot["cumulative_downloaded_bytes"] = sum(d for d, _ in stream_bytes.values())
+            snapshot["cumulative_total_bytes"] = sum(t for _, t in stream_bytes.values())
+            context.update_progress(snapshot)
 
         logger = _JobLogger(context)
         options = build_download_options(
@@ -219,10 +232,13 @@ class YtdlpService:
             seen_files | _candidate_files_from_info(sanitized),
         )
         integrity = self._verify_integrity(context, kind, files, sanitized)
+        file_sizes = _file_sizes(files)
         return {
             "ok": True,
             "kind": kind,
             "files": files,
+            "file_sizes": file_sizes,
+            "total_size_bytes": sum(file_sizes.values()),
             "info": _compact_info(sanitized),
             "integrity": integrity,
         }
@@ -394,6 +410,25 @@ def _package_version(package: str) -> str | None:
         return importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _file_sizes(files: list[str]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for item in files:
+        try:
+            sizes[item] = Path(item).stat().st_size
+        except OSError:
+            continue
+    return sizes
 
 
 def _discover_existing_files(policy: Policy, candidates: set[str]) -> list[str]:

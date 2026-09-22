@@ -409,6 +409,9 @@ def _compact_progress(progress: dict[str, Any]) -> dict[str, Any]:
         "eta",
         "elapsed",
         "tmpfilename",
+        # running totals across video/audio streams (see YtdlpService.download)
+        "cumulative_downloaded_bytes",
+        "cumulative_total_bytes",
         # waiting-for-VOD bookkeeping (see YtdlpService.is_vod_ready)
         "live_status",
         "title",

@@ -2,6 +2,8 @@
 
 `FAKE.info` is the dict returned by extract_info; tests mutate it (for example
 flipping live_status from post_live to was_live) between calls.
+`FAKE.hook_events`, when set, is a list of progress-hook payloads emitted in
+order during a download (to simulate multi-stream downloads).
 """
 
 import sys
@@ -32,8 +34,12 @@ class FakeYoutubeDL:
         home.mkdir(parents=True, exist_ok=True)
         target = home / f"{info['id']}.mp4"
         target.write_bytes(b"\x00" * 16)
+        events = FAKE.hook_events or [
+            {"status": "finished", "filename": str(target), "downloaded_bytes": 16}
+        ]
         for hook in self.options.get("progress_hooks", []):
-            hook({"status": "finished", "filename": str(target), "downloaded_bytes": 16})
+            for event in events:
+                hook(dict(event))
         info["requested_downloads"] = [{"filepath": str(target)}]
         return info
 
@@ -41,7 +47,7 @@ class FakeYoutubeDL:
         return info
 
 
-FAKE = types.SimpleNamespace(info={}, calls=[], YoutubeDL=FakeYoutubeDL)
+FAKE = types.SimpleNamespace(info={}, calls=[], hook_events=None, YoutubeDL=FakeYoutubeDL)
 
 BASE_INFO = {
     "id": "abc",
@@ -59,6 +65,7 @@ class fake_yt_dlp_module:
         self._previous = sys.modules.get("yt_dlp")
         FAKE.info = dict(BASE_INFO)
         FAKE.calls = []
+        FAKE.hook_events = None
         sys.modules["yt_dlp"] = FAKE
         return FAKE
 
