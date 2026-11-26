@@ -1,30 +1,109 @@
+x-expressvpn-env: &expressvpn-env
+  EXPRESSVPN_ACTIVATION_CODE_FILE: /run/secrets/expressvpn_activation_code
+  EXPRESSVPN_INSTALLER_DIR: /installer
+  EXPRESSVPN_PROTOCOL: "${EXPRESSVPN_PROTOCOL:-lightwaytcp}"
+  PROXY_AUTH_REQUIRED: "${PROXY_AUTH_REQUIRED:-true}"
+  PROXY_ACCOUNTS_FILE: /run/secrets/expressvpn-sidecar/proxy_accounts
+  PROXY_LOG_DIR: /var/log/vpn-proxy
+  PROXY_LOG_ROTATE_KEEP: "${PROXY_LOG_ROTATE_KEEP:-30}"
+  SOCKS_HEALTHCHECK_USERNAME: "${SOCKS_HEALTHCHECK_USERNAME:-healthcheck}"
+  SOCKS_LISTEN_ADDR: "0.0.0.0"
+  SOCKS_PORT: "1080"
+
+x-expressvpn-proxy-base: &expressvpn-proxy-base
+  build:
+    context: .
+  restart: unless-stopped
+  cap_add:
+    - NET_ADMIN
+    - SYS_PTRACE
+  devices:
+    - /dev/net/tun:/dev/net/tun
+  stdin_open: true
+  tty: true
+  secrets:
+    - expressvpn_activation_code
+
 services:
   expressvpn-proxy:
-    build:
-      context: .
+    <<: *expressvpn-proxy-base
     container_name: expressvpn-proxy
-    restart: unless-stopped
-    cap_add:
-      - NET_ADMIN
-      - SYS_PTRACE
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    stdin_open: true
-    tty: true
     ports:
-      - "127.0.0.1:1080:1080/tcp"
+      - "127.0.0.1:${SOCKS_PORT_JP:-1080}:1080/tcp"
     environment:
-      EXPRESSVPN_ACTIVATION_CODE_FILE: /run/secrets/expressvpn_activation_code
-      EXPRESSVPN_INSTALLER_DIR: /installer
-      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION:-}"
-      EXPRESSVPN_PROTOCOL: "${EXPRESSVPN_PROTOCOL:-lightwaytcp}"
-      SOCKS_LISTEN_ADDR: "0.0.0.0"
-      SOCKS_PORT: "1080"
+      <<: *expressvpn-env
+      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_JP:-japan-tokyo}"
     volumes:
       - ./installer:/installer:ro
-      - ./state:/var/lib/expressvpn-sidecar
-    secrets:
-      - expressvpn_activation_code
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/jp:/var/lib/expressvpn-sidecar
+      - ./logs/jp:/var/log/vpn-proxy
+
+  expressvpn-proxy-kr:
+    <<: *expressvpn-proxy-base
+    container_name: expressvpn-proxy-kr
+    ports:
+      - "127.0.0.1:${SOCKS_PORT_KR:-1081}:1080/tcp"
+    environment:
+      <<: *expressvpn-env
+      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_KR:-south-korea-2}"
+    volumes:
+      - ./installer:/installer:ro
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/kr:/var/lib/expressvpn-sidecar
+      - ./logs/kr:/var/log/vpn-proxy
+
+  expressvpn-proxy-hk:
+    <<: *expressvpn-proxy-base
+    container_name: expressvpn-proxy-hk
+    ports:
+      - "127.0.0.1:${SOCKS_PORT_HK:-1082}:1080/tcp"
+    environment:
+      <<: *expressvpn-env
+      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_HK:-hong-kong-1}"
+    volumes:
+      - ./installer:/installer:ro
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/hk:/var/lib/expressvpn-sidecar
+      - ./logs/hk:/var/log/vpn-proxy
+
+  expressvpn-proxy-sg:
+    <<: *expressvpn-proxy-base
+    container_name: expressvpn-proxy-sg
+    ports:
+      - "127.0.0.1:${SOCKS_PORT_SG:-1083}:1080/tcp"
+    environment:
+      <<: *expressvpn-env
+      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_SG:-singapore-cbd}"
+    volumes:
+      - ./installer:/installer:ro
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/sg:/var/lib/expressvpn-sidecar
+      - ./logs/sg:/var/log/vpn-proxy
+
+  expressvpn-proxy-dip:
+    <<: *expressvpn-proxy-base
+    container_name: expressvpn-proxy-dip
+    profiles:
+      - dedicated-ip
+    ports:
+      - "127.0.0.1:${SOCKS_PORT_DIP:-1084}:1080/tcp"
+    environment:
+      <<: *expressvpn-env
+      EXPRESSVPN_DEDICATED_IP: "true"
+      EXPRESSVPN_LOCATION: ""
+    volumes:
+      - ./installer:/installer:ro
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/dip:/var/lib/expressvpn-sidecar
+      - ./logs/dip:/var/log/vpn-proxy
+
+  # Proxy endpoints for host-side MCP clients:
+  # - JP: 127.0.0.1:1080, container expressvpn-proxy
+  # - KR: 127.0.0.1:1081, container expressvpn-proxy-kr
+  # - HK: 127.0.0.1:1082, container expressvpn-proxy-hk
+  # - SG: 127.0.0.1:1083, container expressvpn-proxy-sg
+  # - DIP: 127.0.0.1:1084, container expressvpn-proxy-dip
 
 secrets:
   expressvpn_activation_code:

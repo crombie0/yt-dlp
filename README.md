@@ -38,13 +38,16 @@ values when both are present.
   "job_db_path": "/absolute/path/to/ytdlp-mcp-jobs.sqlite3",
   "egress_state_path": "/absolute/path/to/ytdlp-mcp-egress-state.json",
   "download_archive_path": "/absolute/path/to/ytdlp-mcp-download-archive.txt",
+  "ffmpeg_location": "/absolute/path/to/ffmpeg/bin",
+  "js_runtimes": ["deno:/absolute/path/to/deno"],
+  "remote_components": ["ejs:github"],
   "proxy": null,
   "require_proxy": false,
   "active_egress_profile": null,
   "egress_profiles": {
     "local-socks-vpn": {
       "type": "proxy",
-      "proxy": "socks5h://127.0.0.1:1080",
+      "proxy": "socks5h://yt-dlp-mcp:<password>@127.0.0.1:1080",
       "provider": "expressvpn",
       "region": "usa-san-francisco",
       "country": "United States",
@@ -144,7 +147,8 @@ to deny specific hosts or subdomains. Environment overrides are available as
 `YTDLP_MCP_ALLOWED_DOMAINS` and `YTDLP_MCP_BLOCKED_DOMAINS` using comma-separated
 domain lists.
 Set `proxy` or `YTDLP_MCP_PROXY` to route yt-dlp network requests through an
-HTTP(S) or SOCKS proxy, for example `socks5h://127.0.0.1:1080`. Set
+HTTP(S) or SOCKS proxy, for example
+`socks5h://yt-dlp-mcp:<password>@127.0.0.1:1080`. Set
 `require_proxy` or `YTDLP_MCP_REQUIRE_PROXY=true` to fail probe/download calls
 unless a proxy is configured. This prevents accidental direct egress, but it
 does not guarantee anonymity; the proxy/VPN provider and destination site may
@@ -167,7 +171,8 @@ queued or running so in-flight downloads do not unexpectedly switch egress.
 Use `list_egress_templates` and `render_egress_profile_template` to generate
 non-secret config snippets for generic SOCKS proxies, WireGuard sidecars, or
 process-level ExpressVPN-style routes. Secrets belong in the VPN sidecar or
-host environment, not in the MCP config.
+host environment, not in the MCP config. The ExpressVPN sidecar supports
+per-MCP SOCKS accounts so its access log can identify which MCP used the tunnel.
 Profiles may include non-secret metadata (`provider`, `region`, `country`, and
 `country_code`). `verify_egress_profile` automatically verifies the observed
 country when `country_code` is configured, and request tools accept
@@ -177,9 +182,31 @@ country/region; a single VPN sidecar cannot safely serve concurrent countries.
 Set `download_archive_path` to enable yt-dlp's download archive and skip media
 IDs that were already successfully recorded. This reduces duplicate requests
 and helps protect the active exit IP from unnecessary repeat downloads.
+Set `ffmpeg_location` when `ffmpeg`/`ffprobe` are not on the MCP process `PATH`.
+For YouTube, set `js_runtimes` to a supported runtime such as Deno and
+`remote_components` to `["ejs:github"]` so yt-dlp can fetch the EJS challenge
+solver when needed.
 
 ExpressVPN CLI region slugs captured from the installed Linux client are stored
-in `docs/expressvpn-regions.md`.
+in `docs/expressvpn-regions.md`. Always consult that document before changing a
+VPN sidecar location, and use the exact slug there for `EXPRESSVPN_LOCATION` and
+egress profile `region` metadata.
+
+The bundled ExpressVPN sidecar compose file exposes per-country SOCKS endpoints
+for request-level egress selection:
+
+```text
+JP  socks5h://yt-dlp-mcp:<password>@127.0.0.1:1080
+KR  socks5h://yt-dlp-mcp:<password>@127.0.0.1:1081
+HK  socks5h://yt-dlp-mcp:<password>@127.0.0.1:1082
+SG  socks5h://yt-dlp-mcp:<password>@127.0.0.1:1083
+DIP socks5h://yt-dlp-mcp:<password>@127.0.0.1:1084
+```
+
+The Dedicated IP endpoint is behind the sidecar's `dedicated-ip` compose
+profile. Enable its MCP profile only after the `expressvpn-proxy-dip` container
+has verified the dedicated exit IP; it intentionally fails closed instead of
+falling back to a shared ExpressVPN location.
 
 Use this software only for media you are allowed to access and download.
 

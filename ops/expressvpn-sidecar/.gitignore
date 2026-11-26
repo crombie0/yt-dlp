@@ -1,6 +1,8 @@
 installer/*
+logs/*
 secrets/*
 state/*
 !installer/.gitkeep
+!logs/.gitkeep
 !secrets/.gitkeep
 !state/.gitkeep
