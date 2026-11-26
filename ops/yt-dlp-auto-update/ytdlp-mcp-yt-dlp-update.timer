@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly yt-dlp update for yt-dlp-mcp
+
+[Timer]
+OnCalendar=*-*-* 04:20:00
+RandomizedDelaySec=30m
+Persistent=false
+Unit=ytdlp-mcp-yt-dlp-update.service
+
+[Install]
+WantedBy=timers.target

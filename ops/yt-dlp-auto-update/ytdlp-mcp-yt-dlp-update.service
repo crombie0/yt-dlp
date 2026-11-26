@@ -1,0 +1,10 @@
+[Unit]
+Description=Update yt-dlp used by yt-dlp-mcp
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/yt-dlp-mcp
+EnvironmentFile=-/etc/ytdlp-mcp-yt-dlp-update.env
+ExecStart=/opt/yt-dlp-mcp/ops/yt-dlp-auto-update/update-yt-dlp.sh
