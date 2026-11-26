@@ -59,6 +59,47 @@ Each running sidecar counts as its own ExpressVPN client session/device from the
 provider's perspective. If the account limit is reached, one or more containers
 may fail to connect and should be stopped or moved to another account.
 
+## Authorized TCP SYN checks
+
+The `scanner` profile is isolated from the MCP SOCKS endpoints. It creates a
+Japan tunnel (`japan-tokyo` by default) with no host port and starts a separate
+container only after the VPN sidecar is healthy. It is for infrastructure that
+you own or are explicitly authorized to test.
+
+The scanner refuses to start unless both values below are configured in the
+sidecar `.env` file. Its target list is an allowlist, not a default: an empty
+or malformed list exits without sending packets.
+
+```dotenv
+# Examples only: replace with your approved infrastructure range.
+SCANNER_ALLOWED_CIDRS=203.0.113.10/32
+SCANNER_PORTS=22,443
+```
+
+Start the tunnel, then run the one-shot scanner:
+
+```bash
+cd /home/crombie/expressvpn-sidecar
+docker compose --profile scanner up -d --build expressvpn-scan
+docker compose --profile scanner run --rm raw-syn-scanner
+```
+
+The guard requires the `tun0` split-default routes and a Network Lock readiness
+marker written by the VPN sidecar. It accepts no runtime targets or extra
+arguments, uses only the configured CIDR and TCP-port allowlists, and writes
+Nmap output below `scan-results/` (ignored by git). The scanner has `NET_RAW`
+but not `NET_ADMIN`, no host port, a read-only root filesystem, and no access to
+the proxy credentials.
+
+To choose another approved exit, use the location helper rather than editing
+the file by hand, then recreate the scanner sidecar and verify the observed
+egress before running a check:
+
+```bash
+./set-location.sh scan japan-tokyo
+docker compose --profile scanner up -d --force-recreate expressvpn-scan
+```
+
 ## Dedicated IP
 
 The `expressvpn-proxy-dip` service is reserved for an ExpressVPN Dedicated IP
@@ -142,8 +183,8 @@ Daily log rotation is enabled by 3proxy. `PROXY_LOG_ROTATE_KEEP` defaults to
 - The SOCKS proxy starts only after ExpressVPN reports `Connected`; Network Lock
   is enabled after that so later tunnel drops fail closed.
 - Set `EXPRESSVPN_LOCATION_JP`, `EXPRESSVPN_LOCATION_KR`, `EXPRESSVPN_LOCATION_HK`,
-  or `EXPRESSVPN_LOCATION_SG` in `.env` to pin a region. Always choose the exact
-  slug from `../../docs/expressvpn-regions.md`; prefer
-  `./set-location.sh <profile> <region-slug>` so undocumented location names are
-  rejected.
+  `EXPRESSVPN_LOCATION_SG`, or `EXPRESSVPN_LOCATION_SCAN` in `.env` to pin a
+  region. Always choose the exact slug from `../../docs/expressvpn-regions.md`;
+  prefer `./set-location.sh <profile> <region-slug>` so undocumented location
+  names are rejected.
 - Keep `YTDLP_MCP_REQUIRE_PROXY=true` in the MCP config.

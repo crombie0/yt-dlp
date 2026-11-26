@@ -98,12 +98,59 @@ services:
       - ./state/dip:/var/lib/expressvpn-sidecar
       - ./logs/dip:/var/log/vpn-proxy
 
+  # Isolated, opt-in tunnel for authorized infrastructure checks.  It has no
+  # host port and is deliberately separate from the MCP-facing proxy tunnels.
+  expressvpn-scan:
+    <<: *expressvpn-proxy-base
+    container_name: expressvpn-scan
+    profiles:
+      - scanner
+    restart: "no"
+    environment:
+      <<: *expressvpn-env
+      EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_SCAN:-japan-tokyo}"
+      EXPRESSVPN_REQUIRE_NETWORK_LOCK: "true"
+    volumes:
+      - ./installer:/installer:ro
+      - ./secrets:/run/secrets/expressvpn-sidecar:ro
+      - ./state/scan:/var/lib/expressvpn-sidecar
+      - ./logs/scan:/var/log/vpn-proxy
+
+  raw-syn-scanner:
+    build:
+      context: .
+      dockerfile: Scanner.Dockerfile
+    profiles:
+      - scanner
+    network_mode: "service:expressvpn-scan"
+    depends_on:
+      expressvpn-scan:
+        condition: service_healthy
+    cap_add:
+      - NET_RAW
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,size=16m
+    environment:
+      SCANNER_ALLOWED_CIDRS: "${SCANNER_ALLOWED_CIDRS:-}"
+      SCANNER_PORTS: "${SCANNER_PORTS:-}"
+      SCANNER_TUN_INTERFACE: "${SCANNER_TUN_INTERFACE:-tun0}"
+      SCANNER_NETWORK_LOCK_MARKER: /vpn-state/network-lock-ready
+    volumes:
+      - ./state/scan:/vpn-state:ro
+      - ./scan-results:/results
+    restart: "no"
+
   # Proxy endpoints for host-side MCP clients:
   # - JP: 127.0.0.1:1080, container expressvpn-proxy
   # - KR: 127.0.0.1:1081, container expressvpn-proxy-kr
   # - HK: 127.0.0.1:1082, container expressvpn-proxy-hk
   # - SG: 127.0.0.1:1083, container expressvpn-proxy-sg
   # - DIP: 127.0.0.1:1084, container expressvpn-proxy-dip
+  # - Authorized checks: internal-only expressvpn-scan + raw-syn-scanner
 
 secrets:
   expressvpn_activation_code:

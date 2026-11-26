@@ -23,6 +23,8 @@ PROXY_LOG_ROTATE_KEEP="${PROXY_LOG_ROTATE_KEEP:-30}"
 CTL_TIMEOUT="${EXPRESSVPN_CTL_TIMEOUT:-30}"
 CONNECT_TIMEOUT="${EXPRESSVPN_CONNECT_TIMEOUT:-240}"
 NETWORK_LOCK_ENABLE_TIMEOUT="${EXPRESSVPN_NETWORK_LOCK_ENABLE_TIMEOUT:-15}"
+NETWORK_LOCK_REQUIRED="${EXPRESSVPN_REQUIRE_NETWORK_LOCK:-false}"
+NETWORK_LOCK_READY_FILE="${EXPRESSVPN_NETWORK_LOCK_READY_FILE:-/var/lib/expressvpn-sidecar/network-lock-ready}"
 
 log() {
   printf '[expressvpn-sidecar] %s\n' "$*"
@@ -157,6 +159,27 @@ vpn_tunnel_ready() {
   ip route | grep -Eq '^128\.0\.0\.0/1 .* dev tun[0-9]+'
 }
 
+network_lock_enabled() {
+  local output
+  if ! output="$(expressvpnctl --timeout "$CTL_TIMEOUT" get networklock 2>&1)"; then
+    return 1
+  fi
+  grep -Fxiq 'true' <<<"$output"
+}
+
+clear_network_lock_marker() {
+  rm -f "$NETWORK_LOCK_READY_FILE"
+}
+
+write_network_lock_marker() {
+  install -d -m 700 "$(dirname "$NETWORK_LOCK_READY_FILE")"
+  umask 077
+  {
+    printf 'networklock=true\n'
+    printf 'ready_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$NETWORK_LOCK_READY_FILE"
+}
+
 start_expressvpn_daemon() {
   local service_name=""
   if [[ -f /etc/init.d/expressvpn-service ]]; then
@@ -258,6 +281,7 @@ setup_dedicated_ip() {
 }
 
 connect_expressvpn() {
+  clear_network_lock_marker
   log "enabling background mode"
   expressvpnctl_ok background enable || true
 
@@ -291,6 +315,19 @@ connect_expressvpn() {
         expressvpnctl --timeout "$CTL_TIMEOUT" set networklock true >/tmp/expressvpn-networklock 2>&1; then
         log "network lock enable did not complete; continuing with VPN tunnel active"
         sed -n '1,80p' /tmp/expressvpn-networklock || true
+        if is_truthy "$NETWORK_LOCK_REQUIRED"; then
+          log "network lock is required for this sidecar; refusing to start"
+          exit 1
+        fi
+      elif network_lock_enabled; then
+        write_network_lock_marker
+        log "network lock enabled"
+      else
+        log "network lock did not report enabled after configuration"
+        if is_truthy "$NETWORK_LOCK_REQUIRED"; then
+          log "network lock is required for this sidecar; refusing to start"
+          exit 1
+        fi
       fi
       return
     fi

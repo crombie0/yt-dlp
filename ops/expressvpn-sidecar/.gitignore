@@ -1,8 +1,10 @@
 installer/*
 logs/*
+scan-results/*
 secrets/*
 state/*
 !installer/.gitkeep
 !logs/.gitkeep
+!scan-results/.gitkeep
 !secrets/.gitkeep
 !state/.gitkeep

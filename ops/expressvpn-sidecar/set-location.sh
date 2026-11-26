@@ -18,6 +18,7 @@ Examples:
   set-location.sh kr south-korea-2
   set-location.sh hk hong-kong-1
   set-location.sh sg singapore-cbd
+  set-location.sh scan japan-tokyo
 
 The region slug must exist in docs/expressvpn-regions.md.
 Set EXPRESSVPN_SIDECAR_DIR to update a deployed sidecar directory.
@@ -46,9 +47,10 @@ case "$profile" in
   kr) env_key="EXPRESSVPN_LOCATION_KR" ;;
   hk) env_key="EXPRESSVPN_LOCATION_HK" ;;
   sg) env_key="EXPRESSVPN_LOCATION_SG" ;;
+  scan) env_key="EXPRESSVPN_LOCATION_SCAN" ;;
   *)
     echo "Unknown VPN profile: $profile" >&2
-    echo "Supported profiles: jp, kr, hk, sg" >&2
+    echo "Supported profiles: jp, kr, hk, sg, scan" >&2
     exit 2
     ;;
 esac

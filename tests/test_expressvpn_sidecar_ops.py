@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,11 @@ def test_sidecar_shell_scripts_parse() -> None:
             check=True,
             cwd=REPO_ROOT,
         )
+    subprocess.run(
+        [sys.executable, "-m", "py_compile", str(SIDECAR_DIR / "scanner-guard.py")],
+        check=True,
+        cwd=REPO_ROOT,
+    )
 
 
 def test_sidecar_uses_3proxy_for_authenticated_audit_logs() -> None:
@@ -48,6 +54,10 @@ def test_compose_persists_proxy_accounts_and_logs() -> None:
     assert "127.0.0.1:${SOCKS_PORT_DIP:-1084}:1080/tcp" in compose
     assert "dedicated-ip" in compose
     assert 'EXPRESSVPN_DEDICATED_IP: "true"' in compose
+    assert 'EXPRESSVPN_LOCATION: "${EXPRESSVPN_LOCATION_SCAN:-japan-tokyo}"' in compose
+    assert 'network_mode: "service:expressvpn-scan"' in compose
+    assert "NET_RAW" in compose
+    assert "SCANNER_ALLOWED_CIDRS" in compose
 
 
 def test_sidecar_docs_include_account_and_log_workflow() -> None:
@@ -60,6 +70,8 @@ def test_sidecar_docs_include_account_and_log_workflow() -> None:
     assert "DIP 127.0.0.1:1084" in readme
     assert "dedicated_ip_access_code" in readme
     assert "./set-location.sh <profile> <region-slug>" in readme
+    assert "SCANNER_ALLOWED_CIDRS" in readme
+    assert "raw-syn-scanner" in readme
 
 
 def test_create_proxy_account_helper_writes_account_file(tmp_path: Path) -> None:
@@ -81,3 +93,35 @@ def test_create_proxy_account_helper_writes_account_file(tmp_path: Path) -> None
 
     assert accounts_file.read_text(encoding="utf-8") == "yt-dlp-mcp:testpass\n"
     assert "socks5h://yt-dlp-mcp:testpass@127.0.0.1:1080" in result.stdout
+
+
+def test_set_location_supports_the_scanner_profile(tmp_path: Path) -> None:
+    sidecar_dir = tmp_path / "sidecar"
+    env = os.environ | {"EXPRESSVPN_SIDECAR_DIR": str(sidecar_dir)}
+
+    subprocess.run(
+        [str(SIDECAR_DIR / "set-location.sh"), "scan", "japan-tokyo"],
+        check=True,
+        cwd=REPO_ROOT,
+        env=env,
+    )
+
+    assert (sidecar_dir / ".env").read_text(encoding="utf-8") == (
+        "EXPRESSVPN_LOCATION_SCAN=japan-tokyo\n"
+    )
+
+
+def test_scanner_guard_refuses_to_run_without_a_cidr_allowlist() -> None:
+    env = os.environ | {"SCANNER_ALLOWED_CIDRS": "", "SCANNER_PORTS": "22"}
+
+    result = subprocess.run(
+        [sys.executable, str(SIDECAR_DIR / "scanner-guard.py")],
+        check=False,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 78
+    assert "SCANNER_ALLOWED_CIDRS is required" in result.stderr
