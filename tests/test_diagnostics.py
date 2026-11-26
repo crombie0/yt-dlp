@@ -17,6 +17,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
@@ -40,6 +41,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
@@ -53,7 +55,13 @@ class DiagnosticsTests(unittest.TestCase):
             policy = Policy(output_root=Path(root), allowed_domains=("example.com",))
             report = build_environment_diagnostics(
                 policy,
-                {"python": "3.13", "mcp": "1.27.1", "yt_dlp": None, "ffmpeg": None},
+                {
+                    "python": "3.13",
+                    "mcp": "1.27.1",
+                    "yt_dlp": None,
+                    "ffmpeg": None,
+                    "js_runtimes": {},
+                },
             )
 
             checks = {check["name"]: check for check in report["checks"]}
@@ -75,6 +83,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
@@ -92,6 +101,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
@@ -113,6 +123,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
@@ -135,12 +146,30 @@ class DiagnosticsTests(unittest.TestCase):
                     "mcp": "1.27.1",
                     "yt_dlp": "2026.03.17",
                     "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": "deno 2.8.0"},
                 },
             )
 
             checks = {check["name"]: check for check in report["checks"]}
             self.assertEqual(checks["job_db"]["status"], "warning")
             self.assertFalse(checks["job_db"]["parent_exists"])
+
+    def test_reports_js_runtime_warning_when_missing(self):
+        with TemporaryDirectory() as root:
+            policy = Policy(output_root=Path(root), allowed_domains=("example.com",))
+            report = build_environment_diagnostics(
+                policy,
+                {
+                    "python": "3.13",
+                    "mcp": "1.27.1",
+                    "yt_dlp": "2026.03.17",
+                    "ffmpeg": "ffmpeg version 8",
+                    "js_runtimes": {"deno": None},
+                },
+            )
+
+            checks = {check["name"]: check for check in report["checks"]}
+            self.assertEqual(checks["js_runtime"]["status"], "warning")
 
 
 if __name__ == "__main__":

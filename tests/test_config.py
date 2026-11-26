@@ -19,6 +19,9 @@ class ConfigTests(unittest.TestCase):
                         "job_db_path": str(Path(root) / "jobs.sqlite3"),
                         "egress_state_path": str(Path(root) / "egress-state.json"),
                         "download_archive_path": str(Path(root) / "download-archive.txt"),
+                        "ffmpeg_location": str(Path(root) / "tools" / "ffmpeg"),
+                        "js_runtimes": ["deno:/opt/deno/bin/deno"],
+                        "remote_components": ["ejs:github"],
                         "proxy": "socks5h://proxy.example.com:1080",
                         "require_proxy": True,
                         "active_egress_profile": "vpn",
@@ -55,6 +58,12 @@ class ConfigTests(unittest.TestCase):
                 result.policy.resolved_download_archive_path,
                 (Path(root) / "download-archive.txt").resolve(),
             )
+            self.assertEqual(
+                result.policy.resolved_ffmpeg_location,
+                (Path(root) / "tools" / "ffmpeg").resolve(),
+            )
+            self.assertEqual(result.policy.js_runtimes, ("deno:/opt/deno/bin/deno",))
+            self.assertEqual(result.policy.remote_components, ("ejs:github",))
             self.assertTrue(result.policy.allow_local_urls)
             self.assertEqual(result.policy.proxy, "socks5h://proxy.example.com:1080")
             self.assertTrue(result.policy.require_proxy)
@@ -90,6 +99,9 @@ class ConfigTests(unittest.TestCase):
                     "YTDLP_MCP_OUTPUT_ROOT": str(env_output_root),
                     "YTDLP_MCP_JOB_DB_PATH": str(env_job_db_path),
                     "YTDLP_MCP_PROXY": "http://env-proxy.example.com:8080",
+                    "YTDLP_MCP_FFMPEG_LOCATION": str(Path(root) / "env-ffmpeg"),
+                    "YTDLP_MCP_JS_RUNTIMES": "deno:/env/deno,node:/env/node",
+                    "YTDLP_MCP_REMOTE_COMPONENTS": "ejs:github",
                     "YTDLP_MCP_REQUIRE_PROXY": "true",
                     "YTDLP_MCP_ALLOW_LOCAL_URLS": "true",
                     "YTDLP_MCP_ALLOWED_DOMAINS": "example.com, youtu.be",
@@ -101,6 +113,12 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(result.policy.resolved_output_root, env_output_root.resolve())
             self.assertEqual(result.policy.resolved_job_db_path, env_job_db_path.resolve())
             self.assertEqual(result.policy.proxy, "http://env-proxy.example.com:8080")
+            self.assertEqual(
+                result.policy.resolved_ffmpeg_location,
+                (Path(root) / "env-ffmpeg").resolve(),
+            )
+            self.assertEqual(result.policy.js_runtimes, ("deno:/env/deno", "node:/env/node"))
+            self.assertEqual(result.policy.remote_components, ("ejs:github",))
             self.assertTrue(result.policy.require_proxy)
             self.assertTrue(result.policy.allow_local_urls)
             self.assertEqual(result.policy.max_playlist_items, 5)
@@ -111,6 +129,9 @@ class ConfigTests(unittest.TestCase):
                 [
                     "YTDLP_MCP_OUTPUT_ROOT",
                     "YTDLP_MCP_JOB_DB_PATH",
+                    "YTDLP_MCP_FFMPEG_LOCATION",
+                    "YTDLP_MCP_JS_RUNTIMES",
+                    "YTDLP_MCP_REMOTE_COMPONENTS",
                     "YTDLP_MCP_PROXY",
                     "YTDLP_MCP_REQUIRE_PROXY",
                     "YTDLP_MCP_ALLOW_LOCAL_URLS",

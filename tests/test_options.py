@@ -67,6 +67,23 @@ class OptionsTests(unittest.TestCase):
             str(Path("/tmp/ytdlp-mcp-test/archive/downloads.txt").resolve()),
         )
 
+    def test_download_options_include_tooling_paths(self):
+        policy = Policy(
+            output_root=Path("/tmp/ytdlp-mcp-test"),
+            ffmpeg_location=Path("/opt/yt-dlp-tools/ffmpeg/bin"),
+            js_runtimes=("deno:/opt/yt-dlp-tools/deno/bin/deno",),
+            remote_components=("ejs:github",),
+        )
+
+        options = build_download_options(policy, kind="video", playlist_items="1")
+
+        self.assertEqual(options["ffmpeg_location"], "/opt/yt-dlp-tools/ffmpeg/bin")
+        self.assertEqual(
+            options["js_runtimes"],
+            {"deno": {"path": "/opt/yt-dlp-tools/deno/bin/deno"}},
+        )
+        self.assertEqual(options["remote_components"], ["ejs:github"])
+
     def test_audio_download_options_add_postprocessor(self):
         options = build_download_options(self.policy, kind="audio", audio_format="mp3")
         self.assertEqual(options["format"], "bestaudio/best")

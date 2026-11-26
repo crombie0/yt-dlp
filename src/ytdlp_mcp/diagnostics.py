@@ -22,6 +22,7 @@ def build_environment_diagnostics(policy: Policy, versions: dict[str, Any]) -> d
         ),
         _version_check("yt_dlp", versions.get("yt_dlp"), required=True),
         _version_check("ffmpeg", versions.get("ffmpeg"), required=False),
+        _js_runtime_check(versions.get("js_runtimes")),
         _output_root_check(policy.resolved_output_root),
         _job_db_check(policy.resolved_job_db_path),
         _writable_file_check(
@@ -62,6 +63,22 @@ def _version_check(name: str, value: object, *, required: bool) -> dict[str, Any
         "status": status,
         "required": required,
         "detail": message,
+    }
+
+
+def _js_runtime_check(value: object) -> dict[str, Any]:
+    runtimes = value if isinstance(value, dict) else {}
+    available = {name: version for name, version in runtimes.items() if version}
+    return {
+        "name": "js_runtime",
+        "status": OK if available else WARNING,
+        "required": False,
+        "detail": (
+            ", ".join(f"{name}: {version}" for name, version in sorted(available.items()))
+            if available
+            else "recommended JavaScript runtime is missing"
+        ),
+        "runtimes": runtimes,
     }
 
 

@@ -29,6 +29,7 @@ def build_probe_options(policy: Policy, *, playlist_items: str | None = None) ->
         "noplaylist": False,
     }
     _apply_proxy_options(options, policy)
+    _apply_tooling_options(options, policy)
     return options
 
 
@@ -75,6 +76,7 @@ def build_download_options(
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         options["download_archive"] = str(archive_path)
     _apply_proxy_options(options, policy)
+    _apply_tooling_options(options, policy)
     if logger is not None:
         options["logger"] = logger
 
@@ -205,6 +207,27 @@ def _apply_proxy_options(options: dict[str, Any], policy: Policy) -> None:
     proxy = require_outbound_proxy(policy)
     if proxy:
         options["proxy"] = proxy
+
+
+def _apply_tooling_options(options: dict[str, Any], policy: Policy) -> None:
+    ffmpeg_location = policy.resolved_ffmpeg_location
+    if ffmpeg_location is not None:
+        options["ffmpeg_location"] = str(ffmpeg_location)
+    if policy.js_runtimes:
+        options["js_runtimes"] = _js_runtime_options(policy.js_runtimes)
+    if policy.remote_components:
+        options["remote_components"] = list(policy.remote_components)
+
+
+def _js_runtime_options(runtimes: tuple[str, ...]) -> dict[str, dict[str, str | None]]:
+    payload: dict[str, dict[str, str | None]] = {}
+    for runtime in runtimes:
+        name, _, location = runtime.partition(":")
+        config: dict[str, str | None] = {}
+        if location:
+            config["path"] = location
+        payload[name.lower()] = config
+    return payload
 
 
 def _formats_from_info(info: dict[str, Any]) -> list[dict[str, Any]]:

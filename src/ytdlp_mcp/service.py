@@ -40,7 +40,8 @@ class YtdlpService:
             "python": sys.version.split()[0],
             "mcp": _package_version("mcp"),
             "yt_dlp": yt_dlp_version,
-            "ffmpeg": _ffmpeg_version(),
+            "ffmpeg": _ffmpeg_version(self._policy.resolved_ffmpeg_location),
+            "js_runtimes": _js_runtime_versions(self._policy.js_runtimes),
         }
 
     def diagnostics(self) -> dict[str, Any]:
@@ -196,12 +197,13 @@ def _load_yt_dlp() -> Any:
         ) from exc
 
 
-def _ffmpeg_version() -> str | None:
-    if not shutil.which("ffmpeg"):
+def _ffmpeg_version(ffmpeg_location: Path | None = None) -> str | None:
+    executable = _tool_executable("ffmpeg", ffmpeg_location)
+    if executable is None:
         return None
     try:
         result = subprocess.run(
-            ["ffmpeg", "-version"],
+            [str(executable), "-version"],
             check=False,
             capture_output=True,
             text=True,
@@ -211,6 +213,39 @@ def _ffmpeg_version() -> str | None:
         return None
     first_line = result.stdout.splitlines()[0] if result.stdout else ""
     return first_line or None
+
+
+def _js_runtime_versions(runtimes: tuple[str, ...]) -> dict[str, str | None]:
+    versions: dict[str, str | None] = {}
+    for runtime in runtimes or ("deno",):
+        name, _, location = runtime.partition(":")
+        executable = _tool_executable(name, Path(location).expanduser() if location else None)
+        versions[name.lower()] = _runtime_version(executable) if executable else None
+    return versions
+
+
+def _runtime_version(executable: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            [str(executable), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    return first_line or None
+
+
+def _tool_executable(name: str, location: Path | None) -> Path | None:
+    if location is not None:
+        resolved = location.expanduser().resolve()
+        candidate = resolved / name if resolved.is_dir() else resolved
+        return candidate if candidate.exists() else None
+    path = shutil.which(name)
+    return Path(path) if path else None
 
 
 def _package_version(package: str) -> str | None:
