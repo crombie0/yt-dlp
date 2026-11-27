@@ -2,6 +2,7 @@ x-expressvpn-env: &expressvpn-env
   EXPRESSVPN_ACTIVATION_CODE_FILE: /run/secrets/expressvpn_activation_code
   EXPRESSVPN_INSTALLER_DIR: /installer
   EXPRESSVPN_PROTOCOL: "${EXPRESSVPN_PROTOCOL:-lightwaytcp}"
+  EXPRESSVPN_DEBUG_LOGGING: "${EXPRESSVPN_DEBUG_LOGGING:-true}"
   PROXY_AUTH_REQUIRED: "${PROXY_AUTH_REQUIRED:-true}"
   PROXY_ACCOUNTS_FILE: /run/secrets/expressvpn-sidecar/proxy_accounts
   PROXY_LOG_DIR: /var/log/vpn-proxy
@@ -23,6 +24,16 @@ x-expressvpn-proxy-base: &expressvpn-proxy-base
   tty: true
   secrets:
     - expressvpn_activation_code
+  # Overrides the image HEALTHCHECK: slower cadence (the probe hits external
+  # IP-echo services), timeout wide enough for all 3 fallback URLs (3 x 8s),
+  # and start_period past EXPRESSVPN_CONNECT_TIMEOUT (240s) so a slow VPN
+  # connect is not flagged unhealthy during startup.
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/expressvpn-sidecar-healthcheck"]
+    interval: 90s
+    timeout: 30s
+    retries: 3
+    start_period: 300s
 
 services:
   expressvpn-proxy:

@@ -26,8 +26,23 @@ NETWORK_LOCK_ENABLE_TIMEOUT="${EXPRESSVPN_NETWORK_LOCK_ENABLE_TIMEOUT:-15}"
 NETWORK_LOCK_REQUIRED="${EXPRESSVPN_REQUIRE_NETWORK_LOCK:-false}"
 NETWORK_LOCK_READY_FILE="${EXPRESSVPN_NETWORK_LOCK_READY_FILE:-/var/lib/expressvpn-sidecar/network-lock-ready}"
 
+DEBUG_LOGGING="${EXPRESSVPN_DEBUG_LOGGING:-true}"
+DAEMON_LOG_SRC="${EXPRESSVPN_DAEMON_LOG_SRC:-/opt/expressvpn/var/daemon.log}"
+DAEMON_LOG_COPY="${EXPRESSVPN_DAEMON_LOG_COPY:-${PROXY_LOG_DIR}/expressvpn-daemon.log}"
+DAEMON_LOG_COPY_MAX_BYTES="${EXPRESSVPN_DAEMON_LOG_COPY_MAX_BYTES:-52428800}"
+STATE_LOG_FILE="${EXPRESSVPN_STATE_LOG_FILE:-${PROXY_LOG_DIR}/connectionstate.log}"
+ENTRYPOINT_LOG_FILE="${ENTRYPOINT_LOG_FILE:-${PROXY_LOG_DIR}/entrypoint.log}"
+
+# Persist the entrypoint's own output: `docker logs` history is lost when the
+# container is recreated, and it is the only record of how a boot went.
+install -d -m 755 "$PROXY_LOG_DIR"
+if [[ -f "$ENTRYPOINT_LOG_FILE" && "$(stat -c %s "$ENTRYPOINT_LOG_FILE" 2>/dev/null || echo 0)" -gt 5242880 ]]; then
+  mv -f "$ENTRYPOINT_LOG_FILE" "${ENTRYPOINT_LOG_FILE}.1" || true
+fi
+exec > >(tee -a "$ENTRYPOINT_LOG_FILE") 2>&1
+
 log() {
-  printf '[expressvpn-sidecar] %s\n' "$*"
+  printf '[expressvpn-sidecar] %s %s\n' "$(date -Is)" "$*"
 }
 
 ensure_tun() {
@@ -280,6 +295,53 @@ setup_dedicated_ip() {
   fi
 }
 
+copy_daemon_log() {
+  # Mirror the daemon debug log into the persisted volume. tail -n 0 only
+  # (no -n +1): on a plain `docker restart` the source file survives and
+  # re-copying it whole would duplicate history in the copy.
+  local first_attach=1
+  while true; do
+    if [[ ! -f "$DAEMON_LOG_SRC" ]]; then
+      sleep 5
+      continue
+    fi
+    if [[ "$(stat -c %s "$DAEMON_LOG_COPY" 2>/dev/null || echo 0)" -gt "$DAEMON_LOG_COPY_MAX_BYTES" ]]; then
+      mv -f "$DAEMON_LOG_COPY" "${DAEMON_LOG_COPY}.1" || true
+    fi
+    local tail_lines=0
+    if [[ "$first_attach" -eq 1 && ! -s "$DAEMON_LOG_COPY" ]]; then
+      tail_lines="+1"
+    fi
+    first_attach=0
+    timeout 21600 tail -n "$tail_lines" -F "$DAEMON_LOG_SRC" >>"$DAEMON_LOG_COPY" 2>/dev/null || true
+  done
+}
+
+monitor_to_state_log() {
+  # expressvpnctl monitor prints the current value once, then every change.
+  # It exits when the daemon control socket drops, so keep re-attaching; the
+  # re-attach marker itself is a useful signal that the daemon went away.
+  local type="$1" value
+  while true; do
+    expressvpnctl monitor "$type" 2>/dev/null | while IFS= read -r value; do
+      printf '%s %s=%s\n' "$(date -Is)" "$type" "$value" >>"$STATE_LOG_FILE"
+    done || true
+    printf '%s monitor[%s] detached; re-attaching\n' "$(date -Is)" "$type" >>"$STATE_LOG_FILE"
+    sleep 15
+  done
+}
+
+start_observability() {
+  if is_truthy "$DEBUG_LOGGING"; then
+    log "enabling daemon debug logging"
+    expressvpnctl_ok set debuglogging true || true
+    copy_daemon_log &
+  fi
+  monitor_to_state_log connectionstate &
+  monitor_to_state_log networklock &
+  log "observability started (state log: ${STATE_LOG_FILE})"
+}
+
 connect_expressvpn() {
   clear_network_lock_marker
   log "enabling background mode"
@@ -295,15 +357,26 @@ connect_expressvpn() {
     expressvpnctl_ok set protocol "$PROTOCOL" || true
   fi
 
-  if [[ -n "$LOCATION" ]]; then
-    log "connecting to location: $LOCATION"
-    expressvpnctl_ok connect "$LOCATION"
-  elif is_truthy "$DEDICATED_IP"; then
-    log "connecting to dedicated IP/default location"
-    expressvpnctl_ok connect
-  else
-    log "connecting to smart/recent location"
-    expressvpnctl_ok connect
+  # The connect command can fail transiently right after login/protocol
+  # changes (observed 2026-07-06: instant failure killed the entrypoint and
+  # forced a full reinstall via restart policy). Retry before giving up; the
+  # tunnel-ready wait below is the real success criterion either way.
+  local attempt connected_cmd=1
+  for attempt in 1 2 3; do
+    if [[ -n "$LOCATION" ]]; then
+      log "connecting to location: $LOCATION (attempt ${attempt}/3)"
+      expressvpnctl_ok connect "$LOCATION" && { connected_cmd=0; break; }
+    elif is_truthy "$DEDICATED_IP"; then
+      log "connecting to dedicated IP/default location (attempt ${attempt}/3)"
+      expressvpnctl_ok connect && { connected_cmd=0; break; }
+    else
+      log "connecting to smart/recent location (attempt ${attempt}/3)"
+      expressvpnctl_ok connect && { connected_cmd=0; break; }
+    fi
+    sleep 10
+  done
+  if [[ "$connected_cmd" -ne 0 ]]; then
+    log "connect command failed 3 times; waiting for tunnel anyway"
   fi
 
   log "waiting for VPN connection"
@@ -350,6 +423,7 @@ ensure_tun
 install_expressvpn
 start_expressvpn_daemon
 login_expressvpn
+start_observability
 setup_dedicated_ip
 connect_expressvpn
 start_proxy

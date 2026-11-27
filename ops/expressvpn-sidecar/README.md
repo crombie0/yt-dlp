@@ -188,3 +188,21 @@ Daily log rotation is enabled by 3proxy. `PROXY_LOG_ROTATE_KEEP` defaults to
   prefer `./set-location.sh <profile> <region-slug>` so undocumented location
   names are rejected.
 - Keep `YTDLP_MCP_REQUIRE_PROXY=true` in the MCP config.
+
+## Logging map (added 2026-07-06)
+
+Per-region logs under `logs/<jp|kr|hk|sg>/`:
+
+| File | Content | Rotation |
+| --- | --- | --- |
+| `access.log.YYYY.MM.DD` | 3proxy per-connection access log | daily, keep 30 (3proxy) |
+| `entrypoint.log` | container boot history (survives recreation) | >5MB -> `.1` at boot |
+| `connectionstate.log` | every VPN state / network lock transition, timestamped | tiny, none |
+| `expressvpn-daemon.log` | ExpressVPN daemon debug log copy (~1.5MB/day) | >50MB -> `.1` |
+
+Host-side:
+
+- `logs/status/status-YYYY-MM.log` — 10-min snapshot of health/state/region/vpnip per container (`vpn-status-snapshot.sh`, cron `*/10`, retention ~200 days)
+- `~/.hermes/logs/expressvpn-proxy-recover.log` — auto-recovery actions + failure diagnostics (`recover-expressvpn-proxies.sh`, cron `*/5`, trimmed at 5MB)
+
+Debug logging is enabled via `EXPRESSVPN_DEBUG_LOGGING=true` (compose env, default true; set false to quiet the daemon log).
