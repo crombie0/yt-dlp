@@ -70,8 +70,9 @@ def preview_artifact(
         raise ArtifactNotFoundError(f"Artifact file no longer exists for job_id={job_id}.")
 
     byte_limit = _normalize_preview_bytes(max_bytes)
-    raw = path.read_bytes()[:byte_limit]
     stat = path.stat()
+    with path.open("rb") as handle:
+        raw = handle.read(byte_limit)
     mime_type = _guess_mime_type(path)
     is_text = _is_text_artifact(path, mime_type)
     payload: dict[str, Any] = {

@@ -16,6 +16,10 @@ DEFAULT_MAX_PLAYLIST_ITEMS = 20
 DEFAULT_MAX_CONCURRENT_JOBS = 2
 DEFAULT_MAX_LOG_LINES = 200
 DEFAULT_EGRESS_COOLDOWN_SECONDS = 3600
+# Live/post-live media: how often to re-check whether the VOD is ready, and
+# how long a job may wait in total before giving up.
+DEFAULT_LIVE_WAIT_INTERVAL_SECONDS = 600.0
+DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS = 36 * 3600.0
 EGRESS_PROFILE_TYPES = {"proxy", "external_vpn"}
 EGRESS_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -94,6 +98,8 @@ class Policy:
     max_playlist_items: int = DEFAULT_MAX_PLAYLIST_ITEMS
     max_concurrent_jobs: int = DEFAULT_MAX_CONCURRENT_JOBS
     max_log_lines: int = DEFAULT_MAX_LOG_LINES
+    live_wait_interval_seconds: float = DEFAULT_LIVE_WAIT_INTERVAL_SECONDS
+    live_wait_timeout_seconds: float = DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "output_root", Path(self.output_root))
@@ -161,6 +167,14 @@ class Policy:
                 default=DEFAULT_MAX_LOG_LINES,
                 minimum=1,
             ),
+            live_wait_interval_seconds=_env_float(
+                "YTDLP_MCP_LIVE_WAIT_INTERVAL_SECONDS",
+                default=DEFAULT_LIVE_WAIT_INTERVAL_SECONDS,
+            ),
+            live_wait_timeout_seconds=_env_float(
+                "YTDLP_MCP_LIVE_WAIT_TIMEOUT_SECONDS",
+                default=DEFAULT_LIVE_WAIT_TIMEOUT_SECONDS,
+            ),
         )
 
     @property
@@ -194,6 +208,8 @@ class Policy:
             "max_playlist_items": self.max_playlist_items,
             "max_concurrent_jobs": self.max_concurrent_jobs,
             "max_log_lines": self.max_log_lines,
+            "live_wait_interval_seconds": self.live_wait_interval_seconds,
+            "live_wait_timeout_seconds": self.live_wait_timeout_seconds,
         }
 
     @property
@@ -625,6 +641,19 @@ def _env_optional_string(name: str) -> str | None:
     value = os.environ.get(name)
     if value is None or not value.strip():
         return None
+    return value
+
+
+def _env_float(name: str, *, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise PolicyError(f"{name} must be a number.") from exc
+    if value <= 0:
+        raise PolicyError(f"{name} must be greater than 0.")
     return value
 
 

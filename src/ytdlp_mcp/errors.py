@@ -50,6 +50,38 @@ class DownloadError(YtdlpMcpError):
     public_message = "yt-dlp failed while handling the media request."
 
 
+class IncompleteDownloadError(DownloadError):
+    """The media file on disk is much shorter than the source reported.
+
+    Raised after a download "succeeds" from yt-dlp's point of view but the
+    resulting file is truncated (typically fragments were skipped)."""
+
+    code = "DOWNLOAD_INCOMPLETE"
+    public_message = "The downloaded media is shorter than the source duration."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        detail: str | None = None,
+        renamed_files: list[str] | None = None,
+    ):
+        super().__init__(message, detail=detail)
+        self.renamed_files = list(renamed_files or [])
+
+
+class LiveNotReadyError(DownloadError):
+    """The source is a live stream, or a stream that just ended and is still
+    being processed (live_status=post_live). Fragments are unreliable until
+    the platform finishes post-processing, so the job refuses to start."""
+
+    code = "LIVE_NOT_READY"
+    public_message = (
+        "The media is live or still being processed after a live stream; "
+        "retry in a few hours or pass allow_live=true."
+    )
+
+
 class JobNotFoundError(YtdlpMcpError):
     code = "JOB_NOT_FOUND"
     public_message = "No job exists for the supplied job_id."
@@ -63,4 +95,9 @@ class JobCancelledError(YtdlpMcpError):
 def to_error_payload(exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, YtdlpMcpError):
         return exc.to_payload().as_dict()
-    return ErrorPayload("UNEXPECTED_ERROR", str(exc)).as_dict()
+    # Never surface raw internal exception text (filesystem paths, config
+    # values, stack fragments) to the client. Details belong in server logs.
+    return ErrorPayload(
+        "UNEXPECTED_ERROR",
+        "An unexpected internal error occurred.",
+    ).as_dict()

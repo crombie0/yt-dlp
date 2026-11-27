@@ -112,6 +112,28 @@ class OptionsTests(unittest.TestCase):
         self.assertEqual(formats[0]["format_id"], "18")
         self.assertEqual(formats[0]["height"], 360)
 
+    def test_download_options_accept_valid_format_selector(self):
+        options = build_download_options(
+            self.policy, kind="video", format_selector="bv*[height<=720]+ba/b"
+        )
+        self.assertEqual(options["format"], "bv*[height<=720]+ba/b")
+
+    def test_download_options_reject_unsupported_format_selector_characters(self):
+        with self.assertRaises(PolicyError):
+            build_download_options(
+                self.policy, kind="video", format_selector="best; rm -rf /"
+            )
+
+    def test_download_options_reject_overlong_format_selector(self):
+        with self.assertRaises(PolicyError):
+            build_download_options(
+                self.policy, kind="video", format_selector="b" * 201
+            )
+
+    def test_blank_format_selector_falls_back_to_default(self):
+        options = build_download_options(self.policy, kind="video", format_selector="   ")
+        self.assertEqual(options["format"], "bv*+ba/b")
+
 
 if __name__ == "__main__":
     unittest.main()

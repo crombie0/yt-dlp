@@ -14,7 +14,7 @@ authors = [
 ]
 dependencies = [
   "mcp>=1.9",
-  "yt-dlp>=2025.1.15"
+  "yt-dlp>=2026.6.9"
 ]
 
 [project.optional-dependencies]

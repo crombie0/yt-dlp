@@ -5,6 +5,7 @@ import sys
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ytdlp_mcp.policy import Policy
 from ytdlp_mcp.server import create_server
@@ -230,6 +231,45 @@ class FastMcpServerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "JOB_NOT_FOUND")
+
+    async def test_forced_activation_cannot_drop_require_proxy_without_verification(self):
+        # Regression: force must not bypass verification when the activation
+        # would persistently disable require_proxy for an external VPN.
+        from ytdlp_mcp.config import load_configured_policy
+
+        with TemporaryDirectory() as root:
+            config = Path(root) / "ytdlp-mcp.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "output_root": str(Path(root) / "downloads"),
+                        "require_proxy": True,
+                        "egress_state_path": str(Path(root) / "egress-state.json"),
+                        "egress_profiles": {
+                            "process-vpn": {"type": "external_vpn", "enabled": False}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_configured_policy(str(config))
+            server = create_server(loaded.policy, config_source=loaded.source)
+
+            result = await server.call_tool(
+                "activate_egress_profile",
+                {
+                    "profile_name": "process-vpn",
+                    "force": True,
+                    "allow_external_vpn_without_proxy": True,
+                },
+            )
+            payload = _tool_payload(result)
+
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "POLICY_DENIED")
+            # require_proxy must remain enabled in the on-disk config.
+            on_disk = json.loads(config.read_text(encoding="utf-8"))
+            self.assertTrue(on_disk.get("require_proxy"))
 
 
 @unittest.skipUnless(MCP_AVAILABLE, "mcp package is not installed")

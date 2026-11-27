@@ -3,6 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from ytdlp_mcp.artifacts import ArtifactNotFoundError, build_artifact_manifest, preview_artifact
 from ytdlp_mcp.errors import PolicyError
@@ -47,6 +48,23 @@ class ArtifactTests(unittest.TestCase):
             self.assertEqual(preview["encoding"], "base64")
             self.assertEqual(base64.b64decode(preview["base64"]), b"\x00\x01\x02\x03")
             self.assertFalse(preview["is_text"])
+
+    def test_preview_does_not_read_entire_file(self):
+        # Regression: preview must read at most byte_limit bytes, never slurp
+        # the whole file into memory (which would OOM on large media artifacts).
+        with TemporaryDirectory() as root:
+            path = Path(root) / "big.bin"
+            path.write_bytes(b"x" * 1_000_000)
+            policy = Policy(output_root=Path(root))
+
+            with mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("read entire file")
+            ):
+                preview = preview_artifact(policy, "job-1", [str(path)], 0, max_bytes=1024)
+
+            self.assertEqual(preview["bytes_read"], 1024)
+            self.assertEqual(preview["size"], 1_000_000)
+            self.assertTrue(preview["truncated"])
 
     def test_preview_rejects_path_escape(self):
         with TemporaryDirectory() as root:

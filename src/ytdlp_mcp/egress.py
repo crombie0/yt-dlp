@@ -130,12 +130,15 @@ def _curl_command(url: str, *, proxy: str | None, timeout: int) -> list[str]:
     curl = shutil.which("curl")
     if not curl:
         raise DependencyError("curl is required for egress IP checks.")
+    # Intentionally NO --location: validate_url only vets the initial URL, so
+    # following a redirect to a local/internal address (127.0.0.1,
+    # 169.254.169.254, ...) would be an SSRF bypass. Egress IP endpoints
+    # (ipify/ipinfo) return 200 directly and do not need redirect following.
     command = [
         curl,
         "--fail",
         "--silent",
         "--show-error",
-        "--location",
         "--max-time",
         str(max(1, timeout)),
     ]

@@ -5,13 +5,26 @@ import importlib.metadata
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .diagnostics import build_environment_diagnostics
 from .egress_health import EgressHealthStore, classify_failure
-from .errors import DependencyError, DownloadError, JobCancelledError
+from .errors import (
+    DependencyError,
+    DownloadError,
+    IncompleteDownloadError,
+    LiveNotReadyError,
+    YtdlpMcpError,
+)
+from .integrity import (
+    DurationProbe,
+    probe_media_duration,
+    remove_archive_entries,
+    verify_media_duration,
+)
 from .jobs import JobContext
 from .options import (
     build_download_options,
@@ -21,11 +34,24 @@ from .options import (
 )
 from .policy import Policy, validate_url
 
+# live_status values for which fragments are not reliably available yet.
+BLOCKED_LIVE_STATUSES = {"is_live", "post_live"}
+LIVE_RETRY_AFTER_SECONDS = 6 * 3600
+
 
 class YtdlpService:
-    def __init__(self, policy: Policy, *, egress_health: EgressHealthStore | None = None):
+    def __init__(
+        self,
+        policy: Policy,
+        *,
+        egress_health: EgressHealthStore | None = None,
+        duration_probe: DurationProbe | None = None,
+    ):
         self._policy = policy
         self._egress_health = egress_health
+        self._duration_probe: DurationProbe = duration_probe or (
+            lambda path: probe_media_duration(path, ffmpeg_location=policy.resolved_ffmpeg_location)
+        )
 
     def versions(self) -> dict[str, Any]:
         yt_dlp_version: str | None = None
@@ -60,6 +86,45 @@ class YtdlpService:
             self._record_egress_failure(validated_url, exc)
             raise DownloadError("yt-dlp failed while probing the URL.", detail=str(exc)) from exc
 
+    def is_vod_ready(self, url: str, context: JobContext) -> bool:
+        """Probe the URL and report whether it is safe to download now.
+
+        Live (``is_live``) and just-ended (``post_live``) media return False and
+        the job progress is updated so the user can see what is being waited
+        for. Anything else (``was_live``, ``not_live``, unknown) returns True.
+        """
+        context.check_cancelled()
+        info = self.probe(url)
+        live_status = info.get("live_status")
+        ready = live_status not in BLOCKED_LIVE_STATUSES
+        previous = context.store.get(context.job_id).progress or {}
+        checks = int(previous.get("checks") or 0) + 1
+        first_check_at = float(previous.get("first_check_at") or time.time())
+        now = time.time()
+        progress: dict[str, Any] = {
+            "status": "vod_ready" if ready else "waiting_for_vod",
+            "live_status": live_status,
+            "title": info.get("title"),
+            "checks": checks,
+            "first_check_at": first_check_at,
+            "waited_seconds": int(now - first_check_at),
+            "next_check_at": None
+            if ready
+            else now + float(self._policy.live_wait_interval_seconds),
+        }
+        context.store.update_progress(context.job_id, progress)
+        if not ready:
+            context.append_log(
+                "info",
+                f"live_status={live_status}; VOD not ready yet (check #{checks}). "
+                f"Rechecking in {int(self._policy.live_wait_interval_seconds)}s.",
+            )
+        elif checks > 1:
+            context.append_log(
+                "info", f"live_status={live_status}; VOD is ready after {checks} checks."
+            )
+        return ready
+
     def list_formats(self, url: str, *, playlist_items: str | None = None) -> dict[str, Any]:
         info = self.probe(url, playlist_items=playlist_items)
         return {
@@ -79,6 +144,7 @@ class YtdlpService:
         subtitle_format: str = "best",
         output_template: str | None = None,
         playlist_items: str | None = None,
+        allow_live: bool = False,
     ) -> None:
         validated_url = validate_url(url, self._policy)
         self._enforce_egress_available(validated_url)
@@ -105,6 +171,7 @@ class YtdlpService:
         subtitle_format: str = "best",
         output_template: str | None = None,
         playlist_items: str | None = None,
+        allow_live: bool = False,
     ) -> dict[str, Any]:
         context.check_cancelled()
         validated_url = validate_url(url, self._policy)
@@ -112,13 +179,26 @@ class YtdlpService:
         ensure_output_root(self._policy)
         yt_dlp = _load_yt_dlp()
         seen_files: set[str] = set()
+        # yt-dlp reports progress per stream (video, then audio). Track every
+        # stream so the job can also expose the running total across streams.
+        stream_bytes: dict[str, tuple[float, float]] = {}
 
         def progress_hook(progress: dict[str, Any]) -> None:
             context.check_cancelled()
-            context.update_progress(progress)
             filename = progress.get("filename") or progress.get("tmpfilename")
             if filename:
                 seen_files.add(str(filename))
+                downloaded = _number(progress.get("downloaded_bytes"))
+                total = (
+                    _number(progress.get("total_bytes"))
+                    or _number(progress.get("total_bytes_estimate"))
+                    or downloaded
+                )
+                stream_bytes[str(filename)] = (downloaded, total)
+            snapshot = dict(progress)
+            snapshot["cumulative_downloaded_bytes"] = sum(d for d, _ in stream_bytes.values())
+            snapshot["cumulative_total_bytes"] = sum(t for _, t in stream_bytes.values())
+            context.update_progress(snapshot)
 
         logger = _JobLogger(context)
         options = build_download_options(
@@ -133,12 +213,15 @@ class YtdlpService:
             progress_hook=progress_hook,
             logger=logger,
         )
+        if not allow_live:
+            options["match_filter"] = _reject_live_media
 
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(validated_url, download=True)
                 sanitized = ydl.sanitize_info(info)
-        except JobCancelledError:
+        except YtdlpMcpError:
+            # Our own errors (cancellation, live gate) carry their own codes.
             raise
         except Exception as exc:
             self._record_egress_failure(validated_url, exc)
@@ -148,12 +231,59 @@ class YtdlpService:
             self._policy,
             seen_files | _candidate_files_from_info(sanitized),
         )
+        integrity = self._verify_integrity(context, kind, files, sanitized)
+        file_sizes = _file_sizes(files)
         return {
             "ok": True,
             "kind": kind,
             "files": files,
+            "file_sizes": file_sizes,
+            "total_size_bytes": sum(file_sizes.values()),
             "info": _compact_info(sanitized),
+            "integrity": integrity,
         }
+
+    def _verify_integrity(
+        self,
+        context: JobContext,
+        kind: str,
+        files: list[str],
+        info: dict[str, Any],
+    ) -> dict[str, Any]:
+        if kind not in {"video", "audio"}:
+            return {"checked": False, "reason": "not media"}
+        expected = info.get("duration")
+        try:
+            expected_duration = float(expected) if expected is not None else None
+        except (TypeError, ValueError):
+            expected_duration = None
+        try:
+            report = verify_media_duration(
+                files,
+                expected_duration=expected_duration,
+                probe=self._duration_probe,
+            )
+        except IncompleteDownloadError as exc:
+            removed = remove_archive_entries(
+                self._policy.resolved_download_archive_path,
+                extractor_key=info.get("extractor_key") or info.get("extractor"),
+                media_id=info.get("id"),
+            )
+            context.append_log(
+                "error",
+                "Download is incomplete: "
+                f"{exc.detail}. Renamed {len(exc.renamed_files)} file(s) with '.incomplete' "
+                f"and removed {removed} archive entr{'y' if removed == 1 else 'ies'} so the "
+                "media can be retried.",
+            )
+            raise
+        if report.get("checked"):
+            context.append_log(
+                "debug",
+                f"Integrity check passed: {len(report['files'])} file(s) match the "
+                f"reported duration of {report['expected_duration']:.0f}s.",
+            )
+        return report
 
     def _enforce_egress_available(self, url: str) -> None:
         if self._egress_health is not None:
@@ -174,17 +304,44 @@ class YtdlpService:
 
 
 class _JobLogger:
+    """yt-dlp logger that also honours cancellation.
+
+    yt-dlp only invokes progress hooks when bytes move, so a worker stuck in a
+    fragment-retry loop would never notice a cancel request. Every log line is
+    another chance to stop.
+    """
+
     def __init__(self, context: JobContext):
         self._context = context
 
     def debug(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("debug", message)
 
     def warning(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("warning", message)
 
     def error(self, message: str) -> None:
+        self._context.check_cancelled()
         self._context.append_log("error", message)
+
+
+def _reject_live_media(info: dict[str, Any], *, incomplete: bool = False) -> str | None:
+    """yt-dlp match_filter: refuse live or post-live media before downloading."""
+    if incomplete:
+        return None
+    live_status = info.get("live_status")
+    if live_status in BLOCKED_LIVE_STATUSES:
+        title = info.get("title") or info.get("id") or "media"
+        raise LiveNotReadyError(
+            f"'{title}' is not ready to download (live_status={live_status}). "
+            "Live streams and just-finished streams are still being processed by the "
+            "platform, so fragments are missing. Retry later (typically a few hours "
+            "after the stream ended) or pass allow_live=true to force it.",
+            detail=f"live_status={live_status}; retry_after_seconds={LIVE_RETRY_AFTER_SECONDS}",
+        )
+    return None
 
 
 def _load_yt_dlp() -> Any:
@@ -253,6 +410,25 @@ def _package_version(package: str) -> str | None:
         return importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _file_sizes(files: list[str]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for item in files:
+        try:
+            sizes[item] = Path(item).stat().st_size
+        except OSError:
+            continue
+    return sizes
 
 
 def _discover_existing_files(policy: Policy, candidates: set[str]) -> list[str]:
